@@ -1,7 +1,7 @@
 {
   "name": "orca-ask-plugin",
   "private": true,
-  "description": "Orca のプラグインの開発用。Orca はこのファイルを読まない",
+  "description": "Orca のプラグインの開発用。依存は bun で入れる。Orca はこのファイルを読まない",
   "scripts": {
     "typecheck": "tsc -p . --noEmit"
   },
