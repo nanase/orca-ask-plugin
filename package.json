@@ -1,0 +1,12 @@
+{
+  "name": "orca-ask-plugin",
+  "private": true,
+  "description": "Orca のプラグインの開発用。Orca はこのファイルを読まない",
+  "scripts": {
+    "typecheck": "tsc -p . --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.2",
+    "typescript": "5.6.3"
+  }
+}

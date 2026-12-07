@@ -1,0 +1,48 @@
+{
+  "manifestVersion": 2,
+  "id": "orca-ask-plugin",
+  "name": "Ask & TODO",
+  "version": "0.1.0",
+  "description": "HQ の台帳にある人への依頼と報告をサイドバーに並べ、ボタンで HQ に完了や取り下げを知らせる。",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "asks",
+        "title": "Ask & TODO",
+        "icon": "flag",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "asks.toggle",
+        "title": "Ask & TODO: サイドバーの開閉",
+        "action": "sidebar.right.toggle"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "asks",
+        "text": "Ask & TODO -",
+        "icon": "flag",
+        "tooltip": "対応待ちの依頼の件数。押すと右のサイドバーを開閉する",
+        "command": "asks.toggle"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ]
+}
