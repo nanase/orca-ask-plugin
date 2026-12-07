@@ -1,4 +1,4 @@
-// `orca plugin test .` が Node で、Orca と同じ実行環境と確かめで走らせる。
+// `orca plugin test .` が、Orca と同じ実行環境と確かめを使って Node で走らせる。
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 import type { Snapshot } from './protocol'

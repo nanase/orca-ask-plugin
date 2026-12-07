@@ -1,5 +1,5 @@
 // HQ の台帳を読む。台帳の形は claude-skills の hq スキル（scripts/ledger.sh）が決めている。
-// 形を変えるときは、あちらとこちらを両方直す。
+// 形を変えるときは、あちらとこちらの両方を直す。
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Action, Item } from './protocol'
@@ -84,7 +84,7 @@ export function readItems(store: string): Item[] {
         host: fields.place === 'host',
         waiting: fields.state === 'wait'
       }
-      // 無い欄は省く。undefined の値を持つと、Orca がパネルへ渡すときに JSON にできず断る
+      // 無い欄は省く。値が undefined の欄があると、Orca がパネルへ渡すときに JSON にできず断る
       if (fields.command) item.command = fields.command
       items.push(item)
     }

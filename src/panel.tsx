@@ -108,7 +108,7 @@ function ItemCard({ store, item, sent }: { store: Store; item: Item; sent: boole
           <IconButton
             icon="close"
             label={WORDS.hide}
-            tooltip="このパネルでだけ隠す。台帳は変えない"
+            tooltip="台帳は変えずに、このパネルでだけ非表示"
             variant="ghost"
             size="sm"
             onPress={() => hide(store.path, item.id, true)}

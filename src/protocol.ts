@@ -1,7 +1,7 @@
 // パネルとワーカーの取り決め。src/panel.tsx と src/worker.ts の両方が読む。
 export {}
 
-/** 台帳の未解決の項目 1 件。hq スキルの ledger.sh が書くファイルの frontmatter から読む。 */
+/** 台帳の未解決の項目 1 件。hq スキルの ledger.sh が書くファイルの frontmatter から読む */
 export type Item = {
   /** U3・merge-103・close-42・R7 など */
   id: string
@@ -18,7 +18,7 @@ export type Item = {
   waiting: boolean
 }
 
-/** HQ の保管先（.claude/handoff）1 つぶん。 */
+/** HQ の保管先（.claude/handoff）1 つぶん */
 export type Store = {
   /** 保管先の絶対パス */
   path: string

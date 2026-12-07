@@ -13,7 +13,7 @@ const SENT = 'sent'
 const HIDDEN = 'hidden'
 let timer: ReturnType<typeof setInterval> | undefined
 
-/** orca の CLI。Orca が渡す環境変数が無ければ、macOS の既定の置き場、最後に PATH を見る */
+/** orca の CLI。Orca が渡す環境変数を先に見て、無ければ macOS の既定の置き場、最後に PATH を見る */
 function orcaCli(): string {
   const fromEnv = process.env.ORCA_CLI_COMMAND
   if (fromEnv) return fromEnv
@@ -89,7 +89,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         id: 'asks',
         text: `Ask & TODO ${open}`,
         tone: open > 0 ? 'warning' : 'neutral',
-        tooltip: open > 0 ? `対応待ちの依頼が ${open} 件あります。押すと右のサイドバーを開閉します` : '対応待ちの依頼はありません'
+        tooltip: `対応待ちの依頼 ${open} 件`
       })
     }
     return snapshot
@@ -112,8 +112,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     // 詳細を尋ねただけでは、人の番は終わらない
     if (action !== 'detail') await orca.storage.set(SENT, { ...snapshot.sent, [`${store}#${id}`]: Date.now() })
     await refresh(true)
-    const what = { done: 'の完了', withdraw: 'の取り下げ', detail: 'の詳細の依頼' }[action]
-    return { ok: true, message: `${id}${what}を HQ へ知らせました` }
+    const message = {
+      done: `${id} の完了を HQ へ知らせました`,
+      withdraw: `${id} の取り下げを HQ へ知らせました`,
+      detail: `${id} の詳細を HQ に尋ねました`
+    }[action]
+    return { ok: true, message }
   })
 
   orca.panels.handle('items.hide', async ({ store, id, hidden }) => {

@@ -32,7 +32,7 @@
         "id": "asks",
         "text": "Ask & TODO -",
         "icon": "flag",
-        "tooltip": "対応待ちの依頼の件数。押すと右のサイドバーを開閉する",
+        "tooltip": "対応待ちの依頼の件数",
         "command": "asks.toggle"
       }
     ]
