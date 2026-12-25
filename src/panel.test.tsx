@@ -1,84 +1,177 @@
 // `orca plugin test .` が、Orca と同じ実行環境と確かめを使って Node で走らせる。
-import { assert, mockHost, mount, test } from 'orca/testing'
+import { assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
 import type { Snapshot } from './protocol'
+import { APP, PICKS, sample, SITE } from './sample'
 
-const store = '/repo/.claude/handoff'
-const snapshot: Snapshot = {
-  stores: [
-    {
-      path: store,
-      project: 'myapp',
-      hq: 'orca_session_id:abc',
-      items: [
-        { id: 'R7', kind: 'R', sid: 'S11', title: '空状態の文言がデザインに無い', host: false, waiting: true },
-        { id: 'U3', kind: 'U', sid: 'S12', title: 'PR #103 を Ready にする', command: 'gh pr ready 103', host: true, waiting: false }
-      ]
-    }
-  ],
-  sent: {},
-  hidden: {}
-}
+const { WORDS } = panel
 
-function host(sent: unknown[]) {
+/** 送った中身を sent に控えるホスト。answer は items.send の返事 */
+function host(sent: unknown[], snapshot: Snapshot = sample, answer = { ok: true, message: '知らせました' }) {
   return mockHost({
+    results: { 'shell.openExternal': { opened: true } },
     requests: {
       'items.list': () => snapshot,
       'items.send': (input) => {
         sent.push(input)
-        return { ok: true, message: `${input.id} を HQ へ知らせました` }
+        return answer
       },
-      'items.hide': () => snapshot
+      'items.hide': (input) => {
+        sent.push(input)
+        return snapshot
+      }
     }
   })
 }
 
-test('依頼を 1 行ずつ並べ、行の右のボタンで完了報告を頼む', async () => {
-  const sent: unknown[] = []
-  const view = await mount(panel, { host: host(sent) })
-  assert.ok(view.find({ text: /U3 PR #103 を Ready にする/ }))
-  assert.ok(view.find({ label: 'myapp' }))
-  // コマンドは「…」で開くまで出ない
-  assert.equal(view.find({ text: 'gh pr ready 103' }), null)
-  // 報告は切り替えるまで出ない
-  assert.equal(view.find({ text: /空状態の文言/ }), null)
-
-  await view.press({ label: panel.WORDS.done })
-  assert.deepEqual(sent, [{ store, id: 'U3', action: 'done' }])
-  assert.ok(view.find({ text: /U3 を HQ へ知らせました/ }))
+/** 例外・Orca が断る描画や呼び出しが無いことを確かめて閉じる */
+async function close(view: TestPanel) {
   assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
+}
+
+const open = (view: TestPanel, title: RegExp) => view.press({ role: 'button', text: title })
+
+test('一覧に優先度と理由、急ぎの件数を出し、ページを直に開ける', async () => {
+  const h = host([])
+  const view = await mount(panel, { host: h })
+  assert.ok(view.find({ text: /U13 試作とページ名などの選択/ }))
+  assert.ok(view.find({ text: 'S41 が答えを待って停止' }))
+  assert.ok(view.find({ text: '急ぎ' }))
+  assert.ok(view.find({ text: '早めに' }))
+  assert.ok(view.find({ text: 'いつでも' }))
+  assert.ok(view.find({ text: /3 件 · 急ぎ 2 件/ }))
+  assert.ok(view.find({ text: /5 件 · 急ぎ 1 件/ }))
+  await view.press({ label: 'PR を開く' })
+  assert.deepEqual(h.callsOf('shell.openExternal'), [{ url: 'https://github.com/example/myapp/pull/103' }])
+  await view.toggle({ label: WORDS.showReports })
+  assert.equal(view.find({ text: /空状態の文言/ }), null)
+  await close(view)
 })
 
-test('「…」でコマンドと依頼元を開き、取り下げを頼む', async () => {
+test('案の選択は、全部選ぶまで送れない。選んだものと自由記述を一緒に送る', async () => {
+  const sent: unknown[] = []
+  const h = host(sent)
+  const view = await mount(panel, { host: h })
+  await open(view, /U13/)
+  await view.press({ text: '確認ページを開く' })
+  assert.deepEqual(h.callsOf('shell.openExternal'), [{ url: 'https://example.com/compare' }])
+  // 文を選ぶ項目は、押す前から全部の文が読める
+  for (const text of ['道具の一覧', '道具箱', 'すべての道具']) assert.ok(JSON.stringify(view.tree()).includes(text), text)
+  // おすすめは印だけで、最初は何も選ばれていない
+  assert.equal(view.valueOf({ label: 'ページ名' }), '')
+  assert.ok(view.find({ text: 'おすすめ C' }))
+  assert.equal(view.find({ text: WORDS.choose, role: 'button' })?.disabled, true)
+
+  await view.press({ role: 'button', text: '全て不採用' })
+  await view.press({ role: 'button', text: 'C' })
+  await view.select({ label: 'ページ名' }, 'ア')
+  await view.select({ label: '説明文' }, '1')
+  assert.equal(view.find({ text: WORDS.choose, role: 'button' })?.disabled, true)
+  const cards = view.findAll({ role: 'button', text: 'B' })
+  await view.press(cards[cards.length - 1])
+  assert.equal(view.find({ text: WORDS.choose, role: 'button' })?.disabled, false)
+  await view.type({ label: WORDS.note }, 'A の要素も')
+  await view.press({ text: WORDS.choose })
+  assert.deepEqual(sent, [{ store: SITE, id: 'U13', action: 'choose', reply: { picks: PICKS, note: 'A の要素も' } }])
+  // 送り終えた書きかけは残さない
+  assert.deepEqual(view.persisted.plugin.drafts, {})
+
+  const key = `${SITE}#U13`
+  await view.post('items.changed', { ...sample, sent: { [key]: 1 }, answers: { [key]: '試作 C・カード B' } })
+  assert.ok(view.find({ text: /試作 C・カード B/ }))
+  assert.equal(view.find({ text: WORDS.choose }), null)
+  // 尋ね直されたときのために、送った後でも答え直せる
+  await view.press({ text: WORDS.again })
+  assert.ok(view.find({ text: WORDS.choose }))
+  await view.press({ text: WORDS.back })
+  assert.ok(view.find({ text: /3 件 · 急ぎ 1 件/ }))
+  await close(view)
+})
+
+test('自由記述だけでも案の選択に答えられる', async () => {
   const sent: unknown[] = []
   const view = await mount(panel, { host: host(sent) })
-  await view.press({ label: panel.WORDS.more })
-  assert.ok(view.find({ text: 'gh pr ready 103' }))
-  assert.ok(view.find({ text: /依頼元 S12 · 別の環境で打つコマンド/ }))
-  await view.press({ text: panel.WORDS.withdraw })
-  assert.deepEqual(sent, [{ store, id: 'U3', action: 'withdraw' }])
-  await view.unmount()
+  await open(view, /U14/)
+  await view.type({ label: WORDS.note }, 'どちらも長いので短く')
+  await view.press({ text: WORDS.choose })
+  assert.deepEqual(sent, [{ store: SITE, id: 'U14', action: 'choose', reply: { picks: {}, note: 'どちらも長いので短く' } }])
+  await close(view)
 })
 
-test('報告を切り替えて出し、詳細を頼む。送った依頼は送信済みと出る', async () => {
+test('画面の承認は、OK か、直してほしい所を書いた修正の依頼で答える', async () => {
   const sent: unknown[] = []
   const view = await mount(panel, { host: host(sent) })
-  await view.toggle({ label: panel.WORDS.showReports })
-  assert.ok(view.find({ text: /空状態の文言/ }))
-  assert.ok(view.find({ text: panel.WORDS.waiting }))
-  await view.press({ label: panel.WORDS.detail })
-  assert.deepEqual(sent, [{ store, id: 'R7', action: 'detail' }])
-
-  await view.post('items.changed', { ...snapshot, sent: { [`${store}#U3`]: 1 } })
-  assert.ok(view.find({ text: panel.WORDS.sent }))
-  assert.equal(view.find({ label: panel.WORDS.done }), null)
-  await view.unmount()
+  await open(view, /U12/)
+  await view.press({ text: WORDS.ok })
+  await view.press({ text: WORDS.fix })
+  assert.equal(view.find({ text: WORDS.fixSend, role: 'button' })?.disabled, true)
+  await view.type({ label: WORDS.fixNote }, '余白を狭く')
+  await view.press({ text: WORDS.fixSend })
+  assert.deepEqual(sent, [
+    { store: SITE, id: 'U12', action: 'ok' },
+    { store: SITE, id: 'U12', action: 'fix', reply: { note: '余白を狭く' } }
+  ])
+  await close(view)
 })
 
-test('何も無ければそう出す', async () => {
-  const view = await mount(panel, { host: mockHost({ requests: { 'items.list': () => ({ stores: [], sent: {}, hidden: {} }) } }) })
-  assert.ok(view.find({ text: panel.WORDS.empty }))
-  await view.unmount()
+test('コマンドは完了報告と取り下げ、報告は確認と返信と詳細の問い合わせができる', async () => {
+  const sent: unknown[] = []
+  const view = await mount(panel, { host: host(sent) })
+  await open(view, /U16/)
+  assert.ok(view.find({ text: 'fly secrets set RETRY_LIMIT=5' }))
+  assert.ok(view.find({ text: WORDS.hostCommand }))
+  await view.press({ text: WORDS.done })
+  await view.press({ text: WORDS.withdraw })
+  await view.press({ text: WORDS.back })
+  await open(view, /R7/)
+  assert.ok(JSON.stringify(view.tree()).includes('仮に「通知はありません。」と入れました'))
+  assert.equal(view.find({ text: WORDS.withdraw }), null)
+  await view.press({ text: WORDS.detail })
+  assert.ok(view.find({ text: /知らせました/ }))
+  await view.press({ text: WORDS.seen })
+  await view.type({ label: WORDS.reply }, 'その文言でよい')
+  await view.press({ text: WORDS.replySend })
+  await view.press({ text: WORDS.hide })
+  assert.ok(view.find({ text: WORDS.title }))
+  assert.deepEqual(sent, [
+    { store: APP, id: 'U16', action: 'done' },
+    { store: APP, id: 'U16', action: 'withdraw' },
+    { store: APP, id: 'R7', action: 'detail' },
+    { store: APP, id: 'R7', action: 'seen' },
+    { store: APP, id: 'R7', action: 'reply', reply: { note: 'その文言でよい' } },
+    { store: APP, id: 'R7', hidden: true }
+  ])
+  await close(view)
+})
+
+test('送れなかったときは理由を出し、書いた答えを残す', async () => {
+  const view = await mount(panel, { host: host([], sample, { ok: false, message: 'HQ へ送れませんでした' }) })
+  await open(view, /U14/)
+  // 上限の長さまで書いても、Orca が描画を断らない
+  const long = 'あ'.repeat(2000)
+  await view.type({ label: WORDS.note }, long)
+  await view.press({ text: WORDS.choose })
+  assert.ok(view.find({ text: /HQ へ送れませんでした/ }))
+  assert.equal(view.valueOf({ label: WORDS.note }), long)
+  await close(view)
+})
+
+test('書きかけの答えは、同じ番号の別の依頼に出さない', async () => {
+  const key = `${SITE}#U14`
+  const persisted = { plugin: { opened: key, drafts: { [key]: { title: '前の依頼', note: '前の答え', picks: { 説明文: '1' } } } } }
+  const view = await mount(panel, { host: host([]), persisted })
+  assert.equal(view.valueOf({ label: WORDS.note }), '')
+  assert.equal(view.valueOf({ label: '説明文' }), '')
+  await close(view)
+})
+
+test('開いていた依頼が片付いたら一覧へ戻り、何も無ければそう出す', async () => {
+  const view = await mount(panel, { host: host([]), persisted: { plugin: { opened: `${SITE}#U99` } } })
+  assert.ok(view.find({ text: /U13/ }))
+  await view.post('items.changed', { stores: [], sent: {}, hidden: {}, answers: {} })
+  assert.ok(view.find({ text: WORDS.emptyReports }))
+  await close(view)
 })

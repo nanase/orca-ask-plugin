@@ -1,5 +1,5 @@
 // Ask & TODO のパネル。一覧はワーカーが台帳から読み、変わるたびに送ってくる。
-// 配置は、プロジェクトごとに畳める一行の一覧にした（案を並べて A 案に決めた）。
+// 一覧はプロジェクトごとに畳める。1 件を開くと、パネル全体がその依頼に答える画面になる（案を並べて B 案に決めた）。
 import {
   atom,
   Badge,
@@ -11,17 +11,25 @@ import {
   EmptyState,
   Heading,
   IconButton,
+  List,
+  ListItem,
+  Markdown,
   plugin,
+  RadioGroup,
   read,
   Row,
   set,
+  shell,
   Stack,
   Switch,
   Text,
+  Textarea,
   update,
-  type PanelContext
+  type IconName,
+  type PanelContext,
+  type Tone
 } from 'orca'
-import type { Action, Item, Snapshot, Store } from './protocol'
+import { isUrgent, type Action, type Item, type Priority, type Question, type Reply, type Snapshot, type Store } from './protocol'
 
 /** 画面の文言。何も無いときの文言は、案を並べて B 案（対応待ち）に決めた */
 export const WORDS = {
@@ -29,20 +37,57 @@ export const WORDS = {
   showReports: '報告',
   empty: '対応待ちの依頼はありません',
   emptyReports: '対応待ちの依頼も報告もありません',
+  back: '← 一覧',
   done: '完了報告',
   withdraw: '取り下げ',
-  detail: '詳細',
-  more: 'その他の操作',
+  detail: 'HQ に詳細を聞く',
   hide: '非表示',
+  ok: 'OK',
+  fix: '修正の依頼',
+  fixNote: '直してほしい所',
+  fixExample: '例: 見出しの下の余白を狭く',
+  fixSend: '修正の依頼を送信',
+  cancel: '戻る',
+  note: '自由記述',
+  noteExample: '例: C をもとに、A の要素も入れてほしい',
+  choose: '回答を送信',
+  recommend: (label: string) => `おすすめ ${label}`,
+  recommended: (label: string) => `${label}（おすすめ）`,
+  seen: '確認済み',
+  reply: '返信',
+  replyExample: '任意',
+  replySend: '返信を送信',
   sent: '送信済み',
+  again: '送り直し',
   waiting: '子が停止中',
   from: (sid: string) => `依頼元 ${sid}`,
   hostCommand: '別の環境で打つコマンド',
-  count: (n: number) => `${n} 件`,
+  longCommand: 'コマンドが長いため、ここには表示できません。HQ のチャットの一覧から写してください。',
+  noQuestions: '選択肢を読めませんでした。答えを自由記述に書いてください。',
+  count: (n: number, urgent: number) => (urgent > 0 ? `${n} 件 · 急ぎ ${urgent} 件` : `${n} 件`),
   hidden: (n: number) => `非表示 ${n} 件`,
   unhideAll: 'すべて表示',
   noHq: 'HQ の宛先がまだありません。HQ が orca.sh status を流すと送れるようになります。'
 }
+
+const PRIORITY: Record<Priority, { label: string; tone: Tone }> = {
+  urgent: { label: '急ぎ', tone: 'danger' },
+  soon: { label: '早めに', tone: 'warning' },
+  anytime: { label: 'いつでも', tone: 'neutral' }
+}
+
+/** 種類ごとのアイコンと、リンクのボタンの文言 */
+const LOOK: Record<string, { icon: IconName; open: string }> = {
+  approve: { icon: 'globe', open: '確認ページを開く' },
+  choose: { icon: 'layers', open: '確認ページを開く' },
+  U: { icon: 'terminal', open: 'ページを開く' },
+  merge: { icon: 'branch', open: 'PR を開く' },
+  close: { icon: 'check', open: 'issue を開く' },
+  R: { icon: 'file-text', open: 'ページを開く' }
+}
+
+/** 書きかけの答え。番号が振り直された別の依頼に当てないよう、見出しも控える */
+type Draft = Reply & { title: string; fixing?: boolean }
 
 /** ワーカーが最後に送ってきた一覧。答えが来るまでは null */
 const snapshot = atom<Snapshot | null>(null)
@@ -50,16 +95,37 @@ const snapshot = atom<Snapshot | null>(null)
 const result = atom<{ ok: boolean; title: string; message: string } | null>(null)
 /** 送っている途中の項目（保管先#ID） */
 const sending = atom<string | null>(null)
-/** 「…」で開いている項目（保管先#ID）。開くのは 1 件だけ */
-const opened = atom<string | null>(null)
+/** 開いている項目（保管先#ID）。null なら一覧。パネルを閉じても、答えかけの依頼へ戻る */
+const opened = atom<string | null>('opened', null, { persist: 'plugin' })
+/** 送信済みの答えを送り直そうとしている項目（保管先#ID） */
+const redoing = atom<string | null>('redoing', null)
 /** 報告も出すか。パネルを閉じても覚えておく */
-const showReports = atom('showReports', false, { persist: 'plugin' })
+const showReports = atom('showReports', true, { persist: 'plugin' })
 /** 畳んだプロジェクト（保管先のパス → true）。パネルを閉じても覚えておく */
 const folded = atom<Record<string, boolean>>('folded', {}, { persist: 'plugin' })
-
-const MARK: Record<string, string> = { U: '🙋', merge: '🔀', close: '🔒', R: '📋' }
+/** 書きかけの答え（保管先#ID）。パネルを閉じても覚えておく */
+const drafts = atom<Record<string, Draft>>('drafts', {}, { persist: 'plugin' })
 
 const keyOf = (store: Store, item: Item) => `${store.path}#${item.id}`
+const lookOf = (item: Item) => LOOK[item.ask ?? item.kind] ?? LOOK.U
+
+function draftOf(key: string, item: Item): Draft {
+  const saved = read(drafts)[key]
+  return saved?.title === item.title ? saved : { title: item.title }
+}
+
+function patch(key: string, item: Item, part: Partial<Draft>): void {
+  update(drafts, (now) => {
+    const saved = now[key]?.title === item.title ? now[key] : undefined
+    return { ...now, [key]: { ...saved, ...part, title: item.title } }
+  })
+}
+
+function show(key: string | null): void {
+  set(result, null)
+  set(redoing, null)
+  set(opened, key)
+}
 
 async function reload(): Promise<void> {
   try {
@@ -69,15 +135,30 @@ async function reload(): Promise<void> {
   }
 }
 
-async function send(store: Store, item: Item, action: Action): Promise<void> {
-  set(sending, keyOf(store, item))
+async function send(store: Store, item: Item, action: Action, reply?: Reply): Promise<void> {
+  const key = keyOf(store, item)
+  set(sending, key)
+  set(result, null)
   try {
-    const answer = await plugin.request('items.send', { store: store.path, id: item.id, action })
-    set(result, { ...answer, title: answer.ok ? '送信済み' : '送信の失敗' })
+    const answer = await plugin.request('items.send', { store: store.path, id: item.id, action, ...(reply ? { reply } : {}) })
+    // 送れた答えは「送信済み」として本文に出る
+    if (!answer.ok || action === 'detail') set(result, { ...answer, title: answer.ok ? '送信済み' : '送信の失敗' })
+    if (answer.ok && action !== 'detail') {
+      update(drafts, ({ [key]: _sent, ...rest }) => rest)
+      set(redoing, null)
+    }
   } catch (error) {
     set(result, { ok: false, title: '送信の失敗', message: `送れませんでした: ${(error as Error).message}` })
   } finally {
     set(sending, null)
+  }
+}
+
+async function openUrl(url: string): Promise<void> {
+  try {
+    await shell.openExternal(url)
+  } catch (error) {
+    set(result, { ok: false, title: 'ページを開けません', message: `${url}: ${(error as Error).message}` })
   }
 }
 
@@ -97,64 +178,271 @@ export function setup(ctx: PanelContext): void {
   void reload()
 }
 
-/** 1 件を 1 行で出す。右端のボタンで完了報告（報告なら詳細）し、「…」で残りの操作と中身を開く */
+function Result() {
+  const last = read(result)
+  if (!last) return null
+  return (
+    <Callout tone={last.ok ? 'success' : 'danger'} icon={last.ok ? 'check' : 'error'} title={last.title}>
+      {last.message}
+    </Callout>
+  )
+}
+
+/** 優先度・理由・状態の 1 行。どれも無ければ何も出さない */
+function Status({ item, sent }: { item: Item; sent: boolean }) {
+  if (!sent && !item.priority && !item.waiting && !item.reason) return null
+  return (
+    <Row gap="xs" align="center" wrap>
+      {sent ? <Badge tone="success">{WORDS.sent}</Badge> : null}
+      {!sent && item.priority ? <Badge tone={PRIORITY[item.priority].tone}>{PRIORITY[item.priority].label}</Badge> : null}
+      {!sent && item.waiting ? <Badge tone="warning">{WORDS.waiting}</Badge> : null}
+      {item.reason ? (
+        <Text muted size="xs">
+          {item.reason}
+        </Text>
+      ) : null}
+    </Row>
+  )
+}
+
+/** 一覧の 1 件。押すと答える画面を開き、右端のボタンでページを直に開く */
 function ItemLine({ store, item, sent }: { store: Store; item: Item; sent: boolean }) {
-  const key = keyOf(store, item)
-  const busy = read(sending) === key
-  const open = read(opened) === key
-  const off = busy || !store.hq
-  const ask = item.kind !== 'R'
+  const look = lookOf(item)
+  const { url } = item
+  return (
+    <Row gap="none" align="start">
+      <Box grow>
+        <List label={item.title}>
+          <ListItem title={item.id.startsWith(`${item.kind}-`) ? item.title : `${item.id} ${item.title}`} icon={look.icon} onPress={() => show(keyOf(store, item))}>
+            <Status item={item} sent={sent} />
+          </ListItem>
+        </List>
+      </Box>
+      {url ? <IconButton icon="open-external" label={look.open} variant="ghost" size="sm" onPress={() => openUrl(url)} /> : null}
+    </Row>
+  )
+}
+
+/** 選ぶ項目 1 つ。文を読んで選ぶものは全部の文を縦に並べ、記号だけで足りるものは横に並べる */
+function Choice({ q, value, onPick }: { q: Question; value: string | undefined; onPick: (label: string) => void }) {
+  if (q.options.some((o) => o.text)) {
+    return (
+      <RadioGroup
+        label={q.name}
+        value={value ?? ''}
+        options={q.options.map((o) => ({
+          value: o.label,
+          label: o.label === q.recommend ? WORDS.recommended(o.label) : o.label,
+          ...(o.text ? { description: o.text } : {})
+        }))}
+        onChange={onPick}
+      />
+    )
+  }
   return (
     <Stack gap="xs">
-      <Row gap="xs" align="center">
-        <Box grow>
-          <Text truncate>{`${MARK[item.kind] ?? ''} ${item.id} ${item.title}`}</Text>
-        </Box>
-        {item.waiting ? <Badge tone="warning">{WORDS.waiting}</Badge> : null}
-        {sent ? (
-          <Badge tone="success">{WORDS.sent}</Badge>
-        ) : ask ? (
-          <IconButton icon="check" label={WORDS.done} tone="success" variant="ghost" size="sm" disabled={off} onPress={() => send(store, item, 'done')} />
-        ) : (
-          <IconButton icon="info" label={WORDS.detail} variant="ghost" size="sm" disabled={off} onPress={() => send(store, item, 'detail')} />
-        )}
-        <IconButton
-          icon="more"
-          label={WORDS.more}
-          variant="ghost"
-          size="sm"
-          onPress={() => update(opened, (now) => (now === key ? null : key))}
-        />
+      <Row gap="xs" align="center" wrap>
+        <Text weight="medium">{q.name}</Text>
+        {q.recommend ? (
+          <Text muted size="xs">
+            {WORDS.recommend(q.recommend)}
+          </Text>
+        ) : null}
       </Row>
-      {open ? (
-        <Box paddingX="md" paddingY="xs">
-          <Stack gap="xs">
-            {item.command ? <Code block>{item.command}</Code> : null}
-            <Text muted size="xs">
-              {[WORDS.from(item.sid), item.host ? WORDS.hostCommand : ''].filter(Boolean).join(' · ')}
-            </Text>
-            <Row gap="xs" justify="end">
-              <Button variant="ghost" size="sm" onPress={() => hide(store.path, item.id, true)}>
-                {WORDS.hide}
-              </Button>
-              {ask ? (
-                <Button variant="outline" size="sm" disabled={sent || off} onPress={() => send(store, item, 'withdraw')}>
-                  {WORDS.withdraw}
-                </Button>
-              ) : null}
-            </Row>
-          </Stack>
-        </Box>
+      <Row gap="xs" wrap>
+        {q.options.map((o) => (
+          <Button
+            key={o.label}
+            size="sm"
+            variant={value === o.label ? 'solid' : 'outline'}
+            {...(o.label === q.recommend ? { icon: 'star' as const } : {})}
+            onPress={() => onPick(o.label)}
+          >
+            {o.label}
+          </Button>
+        ))}
+      </Row>
+    </Stack>
+  )
+}
+
+/** 答える所。種類ごとにボタンと入力欄を変える */
+function Answer({ store, item }: { store: Store; item: Item }) {
+  const key = keyOf(store, item)
+  const draft = draftOf(key, item)
+  const off = read(sending) === key || !store.hq
+  const note = draft.note?.trim() ?? ''
+  const field = (label: string, placeholder: string) => (
+    <Textarea label={label} rows={3} maxLength={2000} value={draft.note ?? ''} placeholder={placeholder} onChange={(text) => patch(key, item, { note: text })} />
+  )
+
+  if (item.ask === 'approve') {
+    return draft.fixing ? (
+      <Stack gap="sm">
+        {field(WORDS.fixNote, WORDS.fixExample)}
+        <Row gap="xs" justify="end">
+          <Button variant="ghost" size="sm" onPress={() => patch(key, item, { fixing: false })}>
+            {WORDS.cancel}
+          </Button>
+          <Button size="sm" disabled={off || !note} onPress={() => send(store, item, 'fix', { note })}>
+            {WORDS.fixSend}
+          </Button>
+        </Row>
+      </Stack>
+    ) : (
+      <Row gap="xs" wrap>
+        <Button size="sm" icon="check" disabled={off} onPress={() => send(store, item, 'ok')}>
+          {WORDS.ok}
+        </Button>
+        <Button size="sm" variant="outline" icon="edit" disabled={off} onPress={() => patch(key, item, { fixing: true })}>
+          {WORDS.fix}
+        </Button>
+      </Row>
+    )
+  }
+
+  if (item.ask === 'choose') {
+    const questions = item.questions ?? []
+    // 依頼が書き直されて消えた選択肢は、選んでいないものとして扱う
+    const picks = Object.fromEntries(
+      questions.flatMap((q) => {
+        const label = draft.picks?.[q.name]
+        return label && q.options.some((o) => o.label === label) ? [[q.name, label]] : []
+      })
+    )
+    const ready = note !== '' || (questions.length > 0 && questions.every((q) => picks[q.name]))
+    return (
+      <Stack gap="md">
+        {questions.length === 0 ? <Text muted>{WORDS.noQuestions}</Text> : null}
+        {questions.map((q) => (
+          <Choice key={q.name} q={q} value={picks[q.name]} onPick={(label) => patch(key, item, { picks: { ...picks, [q.name]: label } })} />
+        ))}
+        {field(WORDS.note, WORDS.noteExample)}
+        <Row justify="end">
+          <Button size="sm" disabled={off || !ready} onPress={() => send(store, item, 'choose', { picks, ...(note ? { note } : {}) })}>
+            {WORDS.choose}
+          </Button>
+        </Row>
+      </Stack>
+    )
+  }
+
+  if (item.kind === 'R') {
+    return (
+      <Stack gap="sm">
+        {field(WORDS.reply, WORDS.replyExample)}
+        <Row gap="xs" justify="between" wrap>
+          <Button variant="ghost" size="sm" disabled={off} onPress={() => send(store, item, 'detail')}>
+            {WORDS.detail}
+          </Button>
+          <Button size="sm" disabled={off} onPress={() => (note ? send(store, item, 'reply', { note }) : send(store, item, 'seen'))}>
+            {note ? WORDS.replySend : WORDS.seen}
+          </Button>
+        </Row>
+      </Stack>
+    )
+  }
+
+  return (
+    <Row>
+      <Button size="sm" icon="check" disabled={off} onPress={() => send(store, item, 'done')}>
+        {WORDS.done}
+      </Button>
+    </Row>
+  )
+}
+
+/** 1 件に答える画面 */
+function Detail({ store, item, value }: { store: Store; item: Item; value: Snapshot }) {
+  const key = keyOf(store, item)
+  const sent = Boolean(value.sent[key]) && read(redoing) !== key
+  const { url } = item
+  return (
+    <Stack gap="md">
+      <Row gap="xs" justify="between" align="center">
+        <Button variant="ghost" size="sm" onPress={() => show(null)}>
+          {WORDS.back}
+        </Button>
+        <Text muted size="xs">{`${item.id} · ${store.project}`}</Text>
+      </Row>
+      <Stack gap="xs">
+        <Heading>{item.title}</Heading>
+        <Status item={item} sent={false} />
+      </Stack>
+      <Result />
+      {store.hq ? null : (
+        <Callout tone="warning" icon="warning">
+          {WORDS.noHq}
+        </Callout>
+      )}
+      {item.about ? <Text>{item.about}</Text> : null}
+      {url ? (
+        <Stack gap="xs">
+          <Button variant="outline" size="sm" icon="open-external" onPress={() => openUrl(url)}>
+            {lookOf(item).open}
+          </Button>
+          <Text muted size="xs" truncate>
+            {url.replace(/^https?:\/\//, '')}
+          </Text>
+        </Stack>
       ) : null}
+      {item.command ? <Code block>{item.command}</Code> : null}
+      {item.longCommand ? <Text muted>{WORDS.longCommand}</Text> : null}
+      {item.command && item.host ? (
+        <Text muted size="xs">
+          {WORDS.hostCommand}
+        </Text>
+      ) : null}
+      {item.detail ? <Markdown content={item.detail} /> : null}
+      {sent ? (
+        <Stack gap="xs">
+          <Callout tone="success" icon="check" title={WORDS.sent}>
+            {value.answers[key] ?? ''}
+          </Callout>
+          <Row justify="end">
+            <Button variant="ghost" size="sm" onPress={() => set(redoing, key)}>
+              {WORDS.again}
+            </Button>
+          </Row>
+        </Stack>
+      ) : (
+        <Answer store={store} item={item} />
+      )}
+      <Row gap="xs" justify="between" align="center">
+        <Text muted size="xs">
+          {WORDS.from(item.sid)}
+        </Text>
+        <Row gap="none">
+          <Button
+            variant="ghost"
+            size="xs"
+            onPress={() => {
+              show(null)
+              return hide(store.path, item.id, true)
+            }}
+          >
+            {WORDS.hide}
+          </Button>
+          {item.kind !== 'R' && !sent ? (
+            <Button variant="ghost" size="xs" disabled={read(sending) === key || !store.hq} onPress={() => send(store, item, 'withdraw')}>
+              {WORDS.withdraw}
+            </Button>
+          ) : null}
+        </Row>
+      </Row>
     </Stack>
   )
 }
 
 export default function Panel() {
   const value = read(snapshot)
-  const last = read(result)
   const reports = read(showReports)
   const closed = read(folded)
+  const now = read(opened)
+  for (const store of value?.stores ?? []) {
+    const item = store.items.find((i) => keyOf(store, i) === now)
+    if (value && item) return <Detail store={store} item={item} value={value} />
+  }
   const visible = (store: Store) =>
     store.items.filter((i) => (reports || i.kind !== 'R') && !value?.hidden[keyOf(store, i)])
   const stores = value ? value.stores.filter((s) => visible(s).length > 0) : []
@@ -168,11 +456,7 @@ export default function Panel() {
           <IconButton icon="refresh" label="再読み込み" variant="ghost" size="sm" onPress={reload} />
         </Row>
       </Row>
-      {last ? (
-        <Callout tone={last.ok ? 'success' : 'danger'} icon={last.ok ? 'check' : 'error'} title={last.title}>
-          {last.message}
-        </Callout>
-      ) : null}
+      <Result />
       {value === null ? (
         <Text muted>読み込み中…</Text>
       ) : stores.length === 0 ? (
@@ -180,10 +464,11 @@ export default function Panel() {
       ) : (
         stores.map((store) => (
           <Collapsible
+            key={store.path}
             title={store.project}
-            description={WORDS.count(visible(store).length)}
+            description={WORDS.count(visible(store).length, visible(store).filter((i) => isUrgent(i) && !value.sent[keyOf(store, i)]).length)}
             open={!closed[store.path]}
-            onChange={(open) => update(folded, (now) => ({ ...now, [store.path]: !open }))}
+            onChange={(open) => update(folded, (before) => ({ ...before, [store.path]: !open }))}
           >
             <Stack gap="xs">
               {store.hq ? null : (
@@ -192,7 +477,7 @@ export default function Panel() {
                 </Callout>
               )}
               {visible(store).map((item) => (
-                <ItemLine store={store} item={item} sent={Boolean(value.sent[keyOf(store, item)])} />
+                <ItemLine key={item.id} store={store} item={item} sent={Boolean(value.sent[keyOf(store, item)])} />
               ))}
             </Stack>
           </Collapsible>

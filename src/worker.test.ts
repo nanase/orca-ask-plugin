@@ -1,8 +1,10 @@
 // src/worker.ts の activate(orca) を、テスト用のホストと一時フォルダの台帳で動かす。
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { fit, notice, problem, readQuestions, summary, webUrl } from './ledger'
+import type { Item } from './protocol'
 import * as main from './worker'
 
 /** 台帳を 1 つ持つワークスペースを作る。hq を渡すと .hq_to も書く */
@@ -25,7 +27,7 @@ function workspace(hq?: string): { root: string; store: string } {
   return { root, store }
 }
 
-function host(root: string, storage: Record<string, Record<string, number>> = {}) {
+function host(root: string, storage: Record<string, Record<string, number | string>> = {}) {
   return mockHost({
     storage,
     results: {
@@ -40,7 +42,7 @@ function host(root: string, storage: Record<string, Record<string, number>> = {}
   })
 }
 
-test('台帳の未解決の依頼と報告を番号順に並べ、依頼の件数をステータスバーに出す', async () => {
+test('優先度の無い台帳の依頼と報告を並べ、依頼の件数をステータスバーに出す', async () => {
   const { root, store } = workspace('orca_session_id:abc')
   const worker = await mountWorker(main, { host: host(root) })
   try {
@@ -51,7 +53,8 @@ test('台帳の未解決の依頼と報告を番号順に並べ、依頼の件�
     assert.equal(snapshot.stores[0].hq, 'orca_session_id:abc')
     assert.deepEqual(
       snapshot.stores[0].items.map((i) => i.id),
-      ['merge-103', 'R3', 'U2', 'U10']
+      // 子が止まっている R3 が先頭で、残りは番号の順
+      ['R3', 'merge-103', 'U2', 'U10']
     )
     assert.equal(snapshot.stores[0].items.find((i) => i.id === 'U2')?.host, true)
     assert.equal(snapshot.stores[0].items.find((i) => i.id === 'R3')?.waiting, true)
@@ -109,4 +112,138 @@ test('台帳から消えた項目の印は保存先からも消え、同じ番�
     await worker.deactivate()
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('依頼の答え方・優先度・URL・選択肢・報告の詳細を読み、優先度の順に並べる', async () => {
+  const { root, store } = workspace('orca_session_id:abc')
+  const write = (id: string, lines: string, body = '') =>
+    writeFileSync(join(store, 'ledger', 'main', `${id}.md`), `---\nid: ${id}\nsession: S1\ntitle: ${id}: 見出し\nstate: open\n${lines}\n---\n${body}`)
+  write('U20', 'kind: U\nask: choose\npriority: urgent\nreason: 停止中\nurl: https://example.com/a?b=1: 2\nabout: 説明\nquestions: [{"name":"試作","recommend":"B","options":[{"label":"A"},{"label":"B","text":"表: 小"}]}]')
+  write('U21', 'kind: U\nask: approve\npriority: anytime\nreason: 急がない\nurl: file:///etc/hosts')
+  write('U22', 'kind: U\nask: approve\npriority: soon\nreason: 次が待機')
+  write('R9', 'kind: R\npriority: soon\nreason: 次が待機', '1 行目\n\n---\n\n2 行目\n')
+  const worker = await mountWorker(main, { host: host(root) })
+  try {
+    const { items } = (await worker.request('items.list')).stores[0]
+    assert.deepEqual(
+      items.map((i) => i.id),
+      ['R3', 'U20', 'R9', 'U22', 'merge-103', 'U2', 'U10', 'U21']
+    )
+    assert.deepEqual(items[1], {
+      id: 'U20', kind: 'U', sid: 'S1', title: 'U20: 見出し', host: false, waiting: false, ask: 'choose', priority: 'urgent', reason: '停止中', about: '説明', url: 'https://example.com/a?b=1:%202',
+      questions: [{ name: '試作', recommend: 'B', options: [{ label: 'A' }, { label: 'B', text: '表: 小' }] }]
+    })
+    assert.equal(items.find((i) => i.id === 'U21')?.url, undefined)
+    assert.equal(items.find((i) => i.id === 'R9')?.detail, '1 行目\n\n---\n\n2 行目')
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('台帳に依頼が足されたら、見回りを待たずにパネルへ送る', async () => {
+  const { root, store } = workspace('orca_session_id:abc')
+  const worker = await mountWorker(main, { host: host(root) })
+  try {
+    await worker.request('items.list')
+    writeFileSync(join(store, 'ledger', 'main', 'U30.md'), '---\nid: U30\nkind: U\nsession: S1\ntitle: 新しい依頼\nstate: open\n---\n')
+    const found = () => JSON.stringify(worker.posts.at(-1) ?? '').includes('新しい依頼')
+    const end = Date.now() + 5000
+    while (!found() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.ok(found())
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('答えを、HQ が迷わず読める文にする', () => {
+  const item: Item = {
+    id: 'U13', kind: 'U', ask: 'choose', sid: 'S41', title: '試作の選択', host: false, waiting: false,
+    questions: [{ name: '試作', options: [{ label: 'A' }, { label: 'C' }] }, { name: 'ページ名', options: [{ label: 'ア' }, { label: 'イ' }] }]
+  }
+  const picks = { 試作: 'C', ページ名: 'ア' }
+  assert.equal(notice(item, 'choose', { picks }), 'U13 回答（Orca のパネルから）: 試作 C・ページ名 ア\n「試作の選択」（依頼元 S41）への回答です。')
+  assert.equal(summary(item, 'choose', { picks: { 試作: 'C' }, note: ' A の要素も ' }), '試作 C・ページ名 未選択。自由記述: A の要素も')
+  assert.equal(notice(item, 'ok'), 'U13 回答（Orca のパネルから）: OK\n「試作の選択」（依頼元 S41）への回答です。')
+  assert.equal(notice(item, 'fix', { note: '余白を狭く' }), 'U13 回答（Orca のパネルから）: 修正の依頼。自由記述: 余白を狭く\n「試作の選択」（依頼元 S41）への回答です。')
+  assert.equal(notice(item, 'done'), 'U13 完了報告（Orca のパネルから）: 「試作の選択」（依頼元 S41）が済みました。人がパネルの「完了報告」を押しました。')
+  assert.equal(notice(item, 'reply', { note: 'それでよい' }), 'U13 返信（Orca のパネルから）: それでよい\n「試作の選択」（依頼元 S41）への返信です。')
+
+  assert.equal(problem(item, 'choose', { picks }), null)
+  assert.equal(problem(item, 'choose', { note: '選べない' }), null)
+  assert.match(problem(item, 'choose', { picks: { 試作: 'C' } }) ?? '', /すべての項目/)
+  assert.match(problem(item, 'choose', { picks: { ...picks, 試作: 'B' } }) ?? '', /選択肢にありません/)
+  assert.match(problem(item, 'fix', { note: ' ' }) ?? '', /直してほしい所/)
+})
+
+test('http と https のほかの URL と、読めない選択肢を捨てる', () => {
+  assert.equal(webUrl('https://example.com/a'), 'https://example.com/a')
+  for (const bad of ['javascript:alert(1)', 'file:///etc/hosts', 'example.com', '', undefined]) assert.equal(webUrl(bad), undefined)
+  assert.deepEqual(readQuestions('こわれた JSON'), [])
+  assert.deepEqual(readQuestions('[{"name":"試作","recommend":"Z","options":["A",{"label":"B"}]},{"name":"無い"},null]'), [{ name: '試作', options: [{ label: 'B' }] }])
+})
+
+test('無い欄のキーを持たない。Orca は値が undefined の欄を受けない', async () => {
+  const { root } = workspace('orca_session_id:abc')
+  const worker = await mountWorker(main, { host: host(root) })
+  try {
+    for (const item of (await worker.request('items.list')).stores[0].items) {
+      for (const [key, value] of Object.entries(item)) assert.notEqual(value, undefined, `${item.id} の ${key}`)
+    }
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('子が止まっている報告は、いつでもの優先度が付いていても先頭に並ぶ', async () => {
+  const { root, store } = workspace('orca_session_id:abc')
+  writeFileSync(join(store, 'ledger', 'main', 'R5.md'), '---\nid: R5\nkind: R\nsession: S1\ntitle: 停止\nstate: wait\npriority: anytime\nreason: 急がない\n---\n')
+  const worker = await mountWorker(main, { host: host(root) })
+  try {
+    const ids = (await worker.request('items.list')).stores[0].items.map((i) => i.id)
+    assert.deepEqual(ids.slice(0, 2), ['R3', 'R5'])
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('続けて 2 件に答えても、両方の印が残る', async () => {
+  const { root, store } = workspace('orca_session_id:abc')
+  const cli = join(root, 'orca')
+  // U10 の送信だけを遅らせ、後から送った U2 と書き込みの順を入れ替える
+  writeFileSync(cli, '#!/bin/sh\ncase "$4" in U10*) sleep 0.3 ;; esac\necho \'{"ok":true}\'\n')
+  chmodSync(cli, 0o755)
+  const before = process.env.ORCA_CLI_COMMAND
+  process.env.ORCA_CLI_COMMAND = cli
+  const worker = await mountWorker(main, { host: host(root) })
+  try {
+    const answers = await Promise.all(['U10', 'U2'].map((id) => worker.request('items.send', { store, id, action: 'done' })))
+    assert.deepEqual(answers.map((a) => a.ok), [true, true])
+    const { sent, answers: texts } = await worker.request('items.list')
+    assert.deepEqual(Object.keys(sent).sort(), [`${store}#U10`, `${store}#U2`])
+    assert.deepEqual(Object.keys(texts).sort(), [`${store}#U10`, `${store}#U2`])
+  } finally {
+    if (before === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = before
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('渡せる大きさを超えたら、詳細は省いたと書き、コマンドは途中で切らずに省く', () => {
+  const base = { sid: 'S1', title: '見出し', host: false, waiting: false }
+  const items: Item[] = [
+    { ...base, id: 'R1', kind: 'R', detail: 'a'.repeat(60) },
+    { ...base, id: 'R2', kind: 'R', detail: 'b'.repeat(60) },
+    { ...base, id: 'U1', kind: 'U', command: 'c'.repeat(50) },
+    { ...base, id: 'U2', kind: 'U', command: 'make' }
+  ]
+  fit(items, 100)
+  assert.equal(items[0].detail, 'a'.repeat(60))
+  assert.match(items[1].detail ?? '', /省いています/)
+  assert.deepEqual([items[2].command, items[2].longCommand], [undefined, true])
+  assert.equal(items[3].command, 'make')
 })
