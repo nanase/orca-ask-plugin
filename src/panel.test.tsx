@@ -12,7 +12,7 @@ const snapshot: Snapshot = {
       hq: 'orca_session_id:abc',
       items: [
         { id: 'R7', kind: 'R', sid: 'S11', title: '空状態の文言がデザインに無い', host: false, waiting: true },
-        { id: 'U3', kind: 'U', sid: 'S12', title: 'PR #103 を Ready にする', command: 'gh pr ready 103', host: false, waiting: false }
+        { id: 'U3', kind: 'U', sid: 'S12', title: 'PR #103 を Ready にする', command: 'gh pr ready 103', host: true, waiting: false }
       ]
     }
   ],
@@ -20,45 +20,65 @@ const snapshot: Snapshot = {
   hidden: {}
 }
 
-test('依頼を並べ、完了報告と取り下げをワーカーへ頼む。報告は切り替えで出る', async () => {
-  const sent: unknown[] = []
-  const host = mockHost({
+function host(sent: unknown[]) {
+  return mockHost({
     requests: {
       'items.list': () => snapshot,
       'items.send': (input) => {
         sent.push(input)
         return { ok: true, message: `${input.id} を HQ へ知らせました` }
-      }
+      },
+      'items.hide': () => snapshot
     }
   })
-  const view = await mount(panel, { host })
-  assert.ok(view.find({ text: 'gh pr ready 103' }))
+}
+
+test('依頼を 1 行ずつ並べ、行の右のボタンで完了報告を頼む', async () => {
+  const sent: unknown[] = []
+  const view = await mount(panel, { host: host(sent) })
+  assert.ok(view.find({ text: /U3 PR #103 を Ready にする/ }))
+  assert.ok(view.find({ label: 'myapp' }))
+  // コマンドは「…」で開くまで出ない
+  assert.equal(view.find({ text: 'gh pr ready 103' }), null)
+  // 報告は切り替えるまで出ない
   assert.equal(view.find({ text: /空状態の文言/ }), null)
 
-  await view.press({ text: panel.WORDS.done })
-  await view.press({ text: panel.WORDS.withdraw })
-  assert.deepEqual(sent, [
-    { store, id: 'U3', action: 'done' },
-    { store, id: 'U3', action: 'withdraw' }
-  ])
-
-  await view.toggle({ label: panel.WORDS.showReports })
-  assert.ok(view.find({ text: /空状態の文言/ }))
-  assert.ok(view.find({ text: panel.WORDS.waiting }))
-  await view.press({ text: panel.WORDS.detail })
-  assert.deepEqual(sent.at(-1), { store, id: 'R7', action: 'detail' })
-
-  // 送ったものはワーカーが送信済みとして返す
-  await view.post('items.changed', { ...snapshot, sent: { [`${store}#U3`]: 1 } })
-  assert.ok(view.findAll({ text: panel.WORDS.sent }).length > 0)
+  await view.press({ label: panel.WORDS.done })
+  assert.deepEqual(sent, [{ store, id: 'U3', action: 'done' }])
+  assert.ok(view.find({ text: /U3 を HQ へ知らせました/ }))
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
 
+test('「…」でコマンドと依頼元を開き、取り下げを頼む', async () => {
+  const sent: unknown[] = []
+  const view = await mount(panel, { host: host(sent) })
+  await view.press({ label: panel.WORDS.more })
+  assert.ok(view.find({ text: 'gh pr ready 103' }))
+  assert.ok(view.find({ text: /依頼元 S12 · 別の環境で打つコマンド/ }))
+  await view.press({ text: panel.WORDS.withdraw })
+  assert.deepEqual(sent, [{ store, id: 'U3', action: 'withdraw' }])
+  await view.unmount()
+})
+
+test('報告を切り替えて出し、詳細を頼む。送った依頼は送信済みと出る', async () => {
+  const sent: unknown[] = []
+  const view = await mount(panel, { host: host(sent) })
+  await view.toggle({ label: panel.WORDS.showReports })
+  assert.ok(view.find({ text: /空状態の文言/ }))
+  assert.ok(view.find({ text: panel.WORDS.waiting }))
+  await view.press({ label: panel.WORDS.detail })
+  assert.deepEqual(sent, [{ store, id: 'R7', action: 'detail' }])
+
+  await view.post('items.changed', { ...snapshot, sent: { [`${store}#U3`]: 1 } })
+  assert.ok(view.find({ text: panel.WORDS.sent }))
+  assert.equal(view.find({ label: panel.WORDS.done }), null)
+  await view.unmount()
+})
+
 test('何も無ければそう出す', async () => {
-  const host = mockHost({ requests: { 'items.list': () => ({ stores: [], sent: {}, hidden: {} }) } })
-  const view = await mount(panel, { host })
+  const view = await mount(panel, { host: mockHost({ requests: { 'items.list': () => ({ stores: [], sent: {}, hidden: {} }) } }) })
   assert.ok(view.find({ text: panel.WORDS.empty }))
   await view.unmount()
 })
