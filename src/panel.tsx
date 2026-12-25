@@ -96,8 +96,8 @@ type Draft = Reply & { title: string; fixing?: boolean }
 const snapshot = atom<Snapshot | null>(null)
 /** 最後に押したボタンの結果 */
 const result = atom<{ ok: boolean; title: string; message: string } | null>(null)
-/** 送っている途中の項目（保管先#ID） */
-const sending = atom<string | null>(null)
+/** 送っている途中の項目（保管先#ID）と、送っている中身 */
+const sending = atom<Record<string, Action>>({})
 /** 開いている項目（保管先#ID）。null なら一覧。パネルを閉じても、答えかけの依頼へ戻る */
 const opened = atom<string | null>('opened', null, { persist: 'plugin' })
 /** 送信済みの答えを送り直そうとしている項目（保管先#ID） */
@@ -109,23 +109,29 @@ const folded = atom<Record<string, boolean>>('folded', {}, { persist: 'plugin' }
 /** 書きかけの答え（保管先#ID）。パネルを閉じても覚えておく */
 const drafts = atom<Record<string, Draft>>('drafts', {}, { persist: 'plugin' })
 /**
- * drafts と同じものを、このパネルを開いている間だけ持つ。drafts より先に見る。
+ * パネルを開いてから書いた答え。送り終えたものは null にする。drafts より先に見る。
  * ワークスペースを切り替えると、Orca が drafts を少し前の保存済みの値へ戻すためである
  */
-const live = atom<Record<string, Draft>>({})
+const live = atom<Record<string, Draft | null>>({})
 
 const keyOf = (store: Store, item: Item) => `${store.path}#${item.id}`
 const lookOf = (item: Item) => LOOK[item.ask ?? item.kind] ?? LOOK.U
 
 function draftOf(key: string, item: Item): Draft {
-  const saved = read(live)[key] ?? read(drafts)[key]
+  const now = read(live)
+  const saved = key in now ? now[key] : read(drafts)[key]
   return saved?.title === item.title ? saved : { title: item.title }
 }
 
+/** 書きかけを残す。null なら消す。drafts が古い値へ戻されていても、ほかの依頼の分を古いまま保存しない */
+function save(key: string, draft: Draft | null): void {
+  update(live, (now) => ({ ...now, [key]: draft }))
+  const all = { ...read(drafts), ...read(live) }
+  set(drafts, Object.fromEntries(Object.entries(all).flatMap(([k, d]) => (d ? [[k, d]] : []))))
+}
+
 function patch(key: string, item: Item, part: Partial<Draft>): void {
-  const next = { ...draftOf(key, item), ...part }
-  update(live, (now) => ({ ...now, [key]: next }))
-  update(drafts, (now) => ({ ...now, [key]: next }))
+  save(key, { ...draftOf(key, item), ...part })
 }
 
 /** 選んだもの。依頼が書き直されて消えた選択肢は、選んでいないものとして扱う */
@@ -170,21 +176,23 @@ async function reload(): Promise<void> {
 
 async function send(store: Store, item: Item, action: Action, reply?: Reply): Promise<void> {
   const key = keyOf(store, item)
-  set(sending, key)
+  // 送り終える前に別の画面へ移っていても、どの依頼のことか分かるようにする
+  const failed = `${item.id} の送信の失敗`
+  update(sending, (now) => ({ ...now, [key]: action }))
   set(result, null)
   try {
     const answer = await plugin.request('items.send', { store: store.path, id: item.id, action, ...(reply ? { reply } : {}) })
     // 送れた答えは「送信済み」として本文に出る
-    if (!answer.ok || action === 'detail') set(result, { ...answer, title: answer.ok ? '送信済み' : '送信の失敗' })
+    if (!answer.ok || action === 'detail') set(result, { ...answer, title: answer.ok ? '送信済み' : failed })
     if (answer.ok && action !== 'detail') {
-      update(drafts, ({ [key]: _sent, ...rest }) => rest)
-      update(live, (now) => ({ ...now, [key]: { title: item.title } }))
-      set(redoing, null)
+      save(key, null)
+      // 送っている間に、別の依頼の「送り直し」を始めていることがある
+      if (read(redoing) === key) set(redoing, null)
     }
   } catch (error) {
-    set(result, { ok: false, title: '送信の失敗', message: `送れませんでした: ${(error as Error).message}` })
+    set(result, { ok: false, title: failed, message: `送れませんでした: ${(error as Error).message}` })
   } finally {
-    set(sending, null)
+    update(sending, ({ [key]: _done, ...rest }) => rest)
   }
 }
 
@@ -327,8 +335,9 @@ function Answer({ store, item }: { store: Store; item: Item }) {
   const key = keyOf(store, item)
   const draft = draftOf(key, item)
   // 送っている間は書き足せないようにする。送り終えると書きかけを消すためである
-  const busy = read(sending) === key
-  const off = busy || !store.hq
+  const doing = read(sending)[key]
+  const busy = doing !== undefined && doing !== 'detail'
+  const off = doing !== undefined || !store.hq
   // ボタンを押したときは、押した時点の文を読み直す。描いた時点の文だと、打った直後に押すと最後の文字が欠ける
   const typedNote = () => draftOf(key, item).note?.trim() ?? ''
   const note = typedNote()
@@ -488,7 +497,7 @@ function Detail({ store, item, value }: { store: Store; item: Item; value: Snaps
             {WORDS.hide}
           </Button>
           {item.kind !== 'R' && !sent ? (
-            <Button variant="ghost" size="xs" disabled={read(sending) === key || !store.hq} onPress={() => send(store, item, 'withdraw')}>
+            <Button variant="ghost" size="xs" disabled={key in read(sending) || !store.hq} onPress={() => send(store, item, 'withdraw')}>
               {WORDS.withdraw}
             </Button>
           ) : null}

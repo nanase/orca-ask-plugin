@@ -156,6 +156,49 @@ test('送っている間は書き足せず、送り終えたら書きかけを�
   await close(view)
 })
 
+test('2 件を重ねて送っても、片方の終わりがもう片方の画面を変えない', async () => {
+  const finish: Record<string, (answer: { ok: boolean; message: string }) => void> = {}
+  const again = `${SITE}#U14`
+  const snapshot = { ...sample, sent: { [again]: 1 }, answers: { [again]: '説明文 1' } }
+  const h = mockHost({ requests: { 'items.list': () => snapshot, 'items.send': ({ id }) => new Promise<{ ok: boolean; message: string }>((resolve) => (finish[id] = resolve)) } })
+  const view = await mount(panel, { host: h })
+  // 操作は、送信の返事がすべて届くまで終わらない。返事を待たずに次へ進む。その間は 1 操作につき 1 文字しか入らない
+  const acts: Promise<unknown>[] = []
+  const go = async (act: Promise<unknown>) => {
+    acts.push(act)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  await open(view, /U12/)
+  await go(view.press({ text: WORDS.ok }))
+  await go(view.press({ text: WORDS.back }))
+  await go(open(view, /U14/))
+  await go(view.press({ text: WORDS.again }))
+  await go(view.type({ label: WORDS.note }, '別'))
+  await go(view.press({ text: WORDS.choose }))
+  finish.U12({ ok: false, message: '届きません' })
+  await go(view.settled())
+  // U12 が終わっても、U14 はまだ送信中のまま
+  assert.ok(JSON.stringify(view.tree()).includes('U12 の送信の失敗'))
+  assert.equal(view.find({ label: WORDS.note })?.disabled, true)
+  finish.U14({ ok: true, message: '' })
+  await Promise.all(acts)
+  assert.deepEqual(h.callsOf('plugin.request').filter((x) => JSON.stringify(x).includes('別')).length, 1)
+  assert.equal(view.find({ label: WORDS.note }), null)
+  await close(view)
+})
+
+test('報告の詳細を尋ねている間も、返信を書ける', async () => {
+  const h = mockHost({ requests: { 'items.list': () => sample, 'items.send': () => new Promise<{ ok: boolean; message: string }>((resolve) => setTimeout(() => resolve({ ok: true, message: '' }), 150)) } })
+  const view = await mount(panel, { host: h })
+  await open(view, /R7/)
+  const pressed = view.press({ text: WORDS.detail })
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(view.find({ label: WORDS.reply })?.disabled, false)
+  assert.equal(view.find({ text: WORDS.seen, role: 'button' })?.disabled, true)
+  await pressed
+  await close(view)
+})
+
 test('後からほかと一緒に選べなくなった選択肢は、書きかけの組み合わせから外す', async () => {
   const key = `${SITE}#U13`
   const persisted = { plugin: { opened: key, drafts: { [key]: { title: '試作とページ名などの選択', picks: { カード: ['A', '全て不採用'] } } } } }
