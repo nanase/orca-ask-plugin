@@ -139,6 +139,32 @@ test('入力欄へは初めの文だけを渡し、打っている間は値を�
   await close(view)
 })
 
+test('送っている間は書き足せず、送り終えたら書きかけを消す', async () => {
+  let finish = (_answer: { ok: boolean; message: string }) => {}
+  const h = mockHost({ requests: { 'items.list': () => sample, 'items.send': () => new Promise<{ ok: boolean; message: string }>((resolve) => (finish = resolve)) } })
+  const view = await mount(panel, { host: h })
+  await open(view, /U13/)
+  await view.type({ label: WORDS.note }, '答え')
+  const pressed = view.press({ text: WORDS.choose })
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  const off = () => [view.find({ label: WORDS.note }), view.find({ label: 'A', type: 'Checkbox' }), view.find({ label: 'ページ名' }), view.find({ role: 'button', text: '全て不採用' })].map((x) => x?.disabled)
+  assert.deepEqual(off(), [true, true, true, true])
+  finish({ ok: true, message: '' })
+  await pressed
+  assert.deepEqual(off(), [false, false, false, false])
+  assert.deepEqual(view.persisted.plugin.drafts, {})
+  await close(view)
+})
+
+test('後からほかと一緒に選べなくなった選択肢は、書きかけの組み合わせから外す', async () => {
+  const key = `${SITE}#U13`
+  const persisted = { plugin: { opened: key, drafts: { [key]: { title: '試作とページ名などの選択', picks: { カード: ['A', '全て不採用'] } } } } }
+  const view = await mount(panel, { host: host([]), persisted })
+  assert.equal(view.valueOf({ label: 'A', type: 'Checkbox' }), true)
+  assert.equal(view.valueOf({ label: '全て不採用', type: 'Checkbox' }), false)
+  await close(view)
+})
+
 test('自由記述だけでも案の選択に答えられる', async () => {
   const sent: unknown[] = []
   const view = await mount(panel, { host: host(sent) })
