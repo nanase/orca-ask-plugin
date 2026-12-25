@@ -70,8 +70,9 @@ test('案の選択は、全部選ぶまで送れない。選んだものと自�
   await view.select({ label: 'ページ名' }, 'ア')
   await view.select({ label: '説明文' }, '1')
   assert.equal(view.find({ text: WORDS.choose, role: 'button' })?.disabled, true)
-  const cards = view.findAll({ role: 'button', text: 'B' })
-  await view.press(cards[cards.length - 1])
+  // 複数選べる項目は、選んだ順でなく選択肢の順にそろえる
+  await view.toggle({ label: 'C' })
+  await view.toggle({ label: 'A' })
   assert.equal(view.find({ text: WORDS.choose, role: 'button' })?.disabled, false)
   await view.type({ label: WORDS.note }, 'A の要素も')
   await view.press({ text: WORDS.choose })
@@ -88,6 +89,53 @@ test('案の選択は、全部選ぶまで送れない。選んだものと自�
   assert.ok(view.find({ text: WORDS.choose }))
   await view.press({ text: WORDS.back })
   assert.ok(view.find({ text: /3 件 · 急ぎ 1 件/ }))
+  await close(view)
+})
+
+test('複数選べる項目では、ほかと一緒に選べない選択肢が残りを外す', async () => {
+  const sent: unknown[] = []
+  const view = await mount(panel, { host: host(sent) })
+  await open(view, /U13/)
+  const on = () => ['A', 'B（おすすめ）', 'C', '全て不採用'].filter((label) => view.valueOf({ label, type: 'Checkbox' }))
+  await view.toggle({ label: 'A' })
+  await view.toggle({ label: 'B（おすすめ）' })
+  assert.deepEqual(on(), ['A', 'B（おすすめ）'])
+  await view.toggle({ label: '全て不採用' })
+  assert.deepEqual(on(), ['全て不採用'])
+  await view.toggle({ label: 'C' })
+  assert.deepEqual(on(), ['C'])
+  // 全部外したら、選んでいないものとして送る
+  await view.toggle({ label: 'C' })
+  await view.type({ label: WORDS.note }, 'どれも合わない')
+  await view.press({ text: WORDS.choose })
+  assert.deepEqual(sent, [{ store: SITE, id: 'U13', action: 'choose', reply: { picks: {}, note: 'どれも合わない' } }])
+  await close(view)
+})
+
+test('選んだボタンは、色のほかにチェックの印でも分かる', async () => {
+  const view = await mount(panel, { host: host([]) })
+  await open(view, /U13/)
+  const icon = (text: string) => view.find({ role: 'button', text })?.props.icon
+  assert.equal(icon('C'), 'star')
+  await view.press({ role: 'button', text: 'A' })
+  assert.deepEqual([icon('A'), icon('C')], ['check', 'star'])
+  await view.press({ role: 'button', text: 'C' })
+  assert.deepEqual([icon('A'), icon('C')], [undefined, 'check'])
+  // おすすめの印は、選んだ後も項目名の横に残る
+  assert.ok(view.find({ text: 'おすすめ C' }))
+  await close(view)
+})
+
+test('入力欄へは初めの文だけを渡し、打っている間は値を書き戻さない', async () => {
+  const view = await mount(panel, { host: host([]) })
+  await open(view, /U13/)
+  await view.type({ label: WORDS.note }, '見出し')
+  const field = view.find({ label: WORDS.note })
+  // value があると、遅れて届いた古い文を Orca が入力欄へ戻し、日本語の変換が途中で確定する
+  assert.equal(field?.props.value, undefined)
+  await view.press({ text: WORDS.back })
+  await open(view, /U13/)
+  assert.equal(view.valueOf({ label: WORDS.note }), '見出し')
   await close(view)
 })
 

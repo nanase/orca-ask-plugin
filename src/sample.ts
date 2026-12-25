@@ -21,7 +21,7 @@ export const sample: Snapshot = {
             { name: '試作', recommend: 'C', options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }, { label: '全て不採用' }] },
             { name: 'ページ名', recommend: 'ア', options: [{ label: 'ア', text: '道具の一覧' }, { label: 'イ', text: '道具箱' }, { label: 'ウ', text: 'すべての道具' }] },
             { name: '説明文', recommend: '1', options: [{ label: '1', text: 'ブラウザだけで使える道具です。' }, { label: '2', text: '登録なしで、すぐに使えます。' }, { label: '3', text: '毎日の作業を短くする道具です。' }] },
-            { name: 'カード', recommend: 'B', options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }] }
+            { name: 'カード', multiple: true, recommend: 'B', options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }, { label: '全て不採用', exclusive: true }] }
           ]
         },
         { id: 'U14', kind: 'U', ask: 'choose', sid: 'S42', title: '共有画像の説明文の選択', ...plain, priority: 'soon', reason: '画像の書き出しが答えを待機', questions: [{ name: '説明文', recommend: '2', options: [{ label: '1', text: '便利な道具を集めました。' }, { label: '2', text: '登録なしで使える道具の一覧です。' }] }] }
@@ -45,5 +45,5 @@ export const sample: Snapshot = {
   answers: {}
 }
 
-export const PICKS = { 試作: 'C', ページ名: 'ア', 説明文: '1', カード: 'B' }
+export const PICKS = { 試作: 'C', ページ名: 'ア', 説明文: '1', カード: ['A', 'C'] }
 export const NOTE = 'A の写真の見せ方も入れてほしい'

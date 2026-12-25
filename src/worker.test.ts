@@ -146,10 +146,14 @@ test('台帳に依頼が足されたら、見回りを待たずにパネルへ�
   const worker = await mountWorker(main, { host: host(root) })
   try {
     await worker.request('items.list')
-    writeFileSync(join(store, 'ledger', 'main', 'U30.md'), '---\nid: U30\nkind: U\nsession: S1\ntitle: 新しい依頼\nstate: open\n---\n')
+    const add = () => writeFileSync(join(store, 'ledger', 'main', 'U30.md'), '---\nid: U30\nkind: U\nsession: S1\ntitle: 新しい依頼\nstate: open\n---\n')
     const found = () => JSON.stringify(worker.posts.at(-1) ?? '').includes('新しい依頼')
     const end = Date.now() + 5000
-    while (!found() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 50))
+    // 見張りが動き始める前の書き込みは届かないことがあるので、書き直しながら待つ
+    while (!found() && Date.now() < end) {
+      add()
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
     assert.ok(found())
   } finally {
     await worker.deactivate()
@@ -175,6 +179,25 @@ test('答えを、HQ が迷わず読める文にする', () => {
   assert.match(problem(item, 'choose', { picks: { 試作: 'C' } }) ?? '', /すべての項目/)
   assert.match(problem(item, 'choose', { picks: { ...picks, 試作: 'B' } }) ?? '', /選択肢にありません/)
   assert.match(problem(item, 'fix', { note: ' ' }) ?? '', /直してほしい所/)
+})
+
+test('複数選んだ答えを「A と C」の形で送り、一緒に選べない組み合わせは断る', () => {
+  const questions = readQuestions(
+    '[{"name":"カード","multiple":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"},{"label":"全て不採用","exclusive":true}]},{"name":"試作","options":[{"label":"A"},{"label":"C","exclusive":true}]}]'
+  )
+  // exclusive は、1 つだけ選ぶ項目では意味が無いので読まない
+  assert.deepEqual(questions, [
+    { name: 'カード', multiple: true, options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }, { label: '全て不採用', exclusive: true }] },
+    { name: '試作', options: [{ label: 'A' }, { label: 'C' }] }
+  ])
+  const item: Item = { id: 'U13', kind: 'U', ask: 'choose', sid: 'S41', title: '試作の選択', host: false, waiting: false, questions }
+  assert.equal(summary(item, 'choose', { picks: { カード: ['A', 'C'], 試作: 'C' } }), 'カード A と C・試作 C')
+  assert.equal(summary(item, 'choose', { picks: { カード: ['全て不採用'], 試作: 'C' } }), 'カード 全て不採用・試作 C')
+  assert.equal(problem(item, 'choose', { picks: { カード: ['A', 'C'], 試作: 'C' } }), null)
+  assert.match(problem(item, 'choose', { picks: { カード: [], 試作: 'C' } }) ?? '', /すべての項目/)
+  assert.match(problem(item, 'choose', { picks: { カード: ['A', 'Z'], 試作: 'C' } }) ?? '', /「カード Z」は選択肢にありません/)
+  assert.match(problem(item, 'choose', { picks: { カード: ['A', '全て不採用'], 試作: 'C' } }) ?? '', /一緒に選べません/)
+  assert.match(problem(item, 'choose', { picks: { カード: ['A'], 試作: ['A', 'C'] } }) ?? '', /1 つだけ/)
 })
 
 test('http と https のほかの URL と、読めない選択肢を捨てる', () => {

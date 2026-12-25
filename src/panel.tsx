@@ -6,9 +6,11 @@ import {
   Box,
   Button,
   Callout,
+  Checkbox,
   Code,
   Collapsible,
   EmptyState,
+  Field,
   Heading,
   IconButton,
   List,
@@ -29,7 +31,7 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import { isUrgent, type Action, type Item, type Priority, type Question, type Reply, type Snapshot, type Store } from './protocol'
+import { isUrgent, pickedIn, type Action, type Item, type Picks, type Priority, type Question, type Reply, type Snapshot, type Store } from './protocol'
 
 /** 画面の文言。何も無いときの文言は、案を並べて B 案（対応待ち）に決めた */
 export const WORDS = {
@@ -53,6 +55,7 @@ export const WORDS = {
   choose: '回答を送信',
   recommend: (label: string) => `おすすめ ${label}`,
   recommended: (label: string) => `${label}（おすすめ）`,
+  multiple: '複数選択可',
   seen: '確認済み',
   reply: '返信',
   replyExample: '任意',
@@ -105,6 +108,11 @@ const showReports = atom('showReports', true, { persist: 'plugin' })
 const folded = atom<Record<string, boolean>>('folded', {}, { persist: 'plugin' })
 /** 書きかけの答え（保管先#ID）。パネルを閉じても覚えておく */
 const drafts = atom<Record<string, Draft>>('drafts', {}, { persist: 'plugin' })
+/**
+ * 入力欄で打った文（保管先#ID と見出し）。送るときは drafts より先に見る。
+ * ワークスペースを切り替えると、Orca が drafts を少し前の保存済みの値へ戻すためである
+ */
+const typed = atom<Record<string, string>>({})
 
 const keyOf = (store: Store, item: Item) => `${store.path}#${item.id}`
 const lookOf = (item: Item) => LOOK[item.ask ?? item.kind] ?? LOOK.U
@@ -119,6 +127,43 @@ function patch(key: string, item: Item, part: Partial<Draft>): void {
     const saved = now[key]?.title === item.title ? now[key] : undefined
     return { ...now, [key]: { ...saved, ...part, title: item.title } }
   })
+}
+
+/** 依頼 1 件を見分ける名前。同じ番号の別の依頼と取り違えないよう、見出しも含める */
+const nameOf = (key: string, item: Item) => `${key} ${item.title}`
+
+function noteOf(key: string, item: Item): string {
+  return read(typed)[nameOf(key, item)] ?? draftOf(key, item).note ?? ''
+}
+
+function write(key: string, item: Item, note: string): void {
+  update(typed, (now) => ({ ...now, [nameOf(key, item)]: note }))
+  patch(key, item, { note })
+}
+
+/** 選んだもの。依頼が書き直されて消えた選択肢は、選んでいないものとして扱う */
+function picksOf(key: string, item: Item): Picks {
+  const { picks } = draftOf(key, item)
+  return Object.fromEntries(
+    (item.questions ?? []).flatMap((q): [string, string | string[]][] => {
+      const saved = pickedIn(picks, q.name)
+      const labels = q.options.map((o) => o.label).filter((label) => saved.includes(label))
+      if (q.multiple) return labels.length > 0 ? [[q.name, labels]] : []
+      return labels.length === 1 ? [[q.name, labels[0]]] : []
+    })
+  )
+}
+
+function pick(key: string, item: Item, q: Question, label: string, on = true): void {
+  const picks = picksOf(key, item)
+  const next = (): string | string[] => {
+    if (!q.multiple) return label
+    const alone = (x: string) => q.options.some((o) => o.label === x && o.exclusive)
+    const others = pickedIn(picks, q.name).filter((x) => x !== label)
+    if (!on) return others
+    return alone(label) ? [label] : [...others.filter((x) => !alone(x)), label]
+  }
+  patch(key, item, { picks: { ...picks, [q.name]: next() } })
 }
 
 function show(key: string | null): void {
@@ -145,6 +190,7 @@ async function send(store: Store, item: Item, action: Action, reply?: Reply): Pr
     if (!answer.ok || action === 'detail') set(result, { ...answer, title: answer.ok ? '送信済み' : '送信の失敗' })
     if (answer.ok && action !== 'detail') {
       update(drafts, ({ [key]: _sent, ...rest }) => rest)
+      update(typed, ({ [nameOf(key, item)]: _sent, ...rest }) => rest)
       set(redoing, null)
     }
   } catch (error) {
@@ -224,18 +270,38 @@ function ItemLine({ store, item, sent }: { store: Store; item: Item; sent: boole
 }
 
 /** 選ぶ項目 1 つ。文を読んで選ぶものは全部の文を縦に並べ、記号だけで足りるものは横に並べる */
-function Choice({ q, value, onPick }: { q: Question; value: string | undefined; onPick: (label: string) => void }) {
-  if (q.options.some((o) => o.text)) {
+function Choice({ q, picked, onPick }: { q: Question; picked: string[]; onPick: (label: string, on?: boolean) => void }) {
+  const hasText = q.options.some((o) => o.text)
+  const nameOfOption = (label: string) => (label === q.recommend ? WORDS.recommended(label) : label)
+  if (q.multiple) {
+    const boxes = q.options.map((o) => (
+      <Checkbox
+        key={o.label}
+        label={nameOfOption(o.label)}
+        {...(o.text ? { description: o.text } : {})}
+        checked={picked.includes(o.label)}
+        onChange={(on) => onPick(o.label, on)}
+      />
+    ))
+    return (
+      <Field label={q.name} description={WORDS.multiple}>
+        {hasText ? (
+          <Stack gap="sm">{boxes}</Stack>
+        ) : (
+          <Row gap="md" wrap>
+            {boxes}
+          </Row>
+        )}
+      </Field>
+    )
+  }
+  if (hasText) {
     return (
       <RadioGroup
         label={q.name}
-        value={value ?? ''}
-        options={q.options.map((o) => ({
-          value: o.label,
-          label: o.label === q.recommend ? WORDS.recommended(o.label) : o.label,
-          ...(o.text ? { description: o.text } : {})
-        }))}
-        onChange={onPick}
+        value={picked[0] ?? ''}
+        options={q.options.map((o) => ({ value: o.label, label: nameOfOption(o.label), ...(o.text ? { description: o.text } : {}) }))}
+        onChange={(label) => onPick(label)}
       />
     )
   }
@@ -250,17 +316,17 @@ function Choice({ q, value, onPick }: { q: Question; value: string | undefined; 
         ) : null}
       </Row>
       <Row gap="xs" wrap>
-        {q.options.map((o) => (
-          <Button
-            key={o.label}
-            size="sm"
-            variant={value === o.label ? 'solid' : 'outline'}
-            {...(o.label === q.recommend ? { icon: 'star' as const } : {})}
-            onPress={() => onPick(o.label)}
-          >
-            {o.label}
-          </Button>
-        ))}
+        {q.options.map((o) => {
+          // 色だけでは選んだものを見分けられないテーマがあるので、チェックの印も付ける
+          const look = picked.includes(o.label)
+            ? ({ variant: 'solid', tone: 'accent', icon: 'check' } as const)
+            : ({ variant: 'outline', ...(o.label === q.recommend ? { icon: 'star' as const } : {}) } as const)
+          return (
+            <Button key={o.label} size="sm" {...look} onPress={() => onPick(o.label)}>
+              {o.label}
+            </Button>
+          )
+        })}
       </Row>
     </Stack>
   )
@@ -271,9 +337,13 @@ function Answer({ store, item }: { store: Store; item: Item }) {
   const key = keyOf(store, item)
   const draft = draftOf(key, item)
   const off = read(sending) === key || !store.hq
-  const note = draft.note?.trim() ?? ''
+  // ボタンを押したときは、押した時点の文を noteOf で読み直す。描いた時点の文だと、打った直後に押すと最後の文字が欠ける
+  const typedNote = () => noteOf(key, item).trim()
+  const note = typedNote()
+  // value ではなく defaultValue で渡し、打っている間は入力欄へ値を書き戻さない。
+  // 書き戻すと、遅れて届いた古い文で日本語の変換が途中で確定することがある
   const field = (label: string, placeholder: string) => (
-    <Textarea label={label} rows={3} maxLength={2000} value={draft.note ?? ''} placeholder={placeholder} onChange={(text) => patch(key, item, { note: text })} />
+    <Textarea label={label} rows={3} maxLength={2000} defaultValue={noteOf(key, item)} placeholder={placeholder} onChange={(text) => write(key, item, text)} />
   )
 
   if (item.ask === 'approve') {
@@ -284,7 +354,7 @@ function Answer({ store, item }: { store: Store; item: Item }) {
           <Button variant="ghost" size="sm" onPress={() => patch(key, item, { fixing: false })}>
             {WORDS.cancel}
           </Button>
-          <Button size="sm" disabled={off || !note} onPress={() => send(store, item, 'fix', { note })}>
+          <Button size="sm" disabled={off || !note} onPress={() => send(store, item, 'fix', { note: typedNote() })}>
             {WORDS.fixSend}
           </Button>
         </Row>
@@ -303,23 +373,21 @@ function Answer({ store, item }: { store: Store; item: Item }) {
 
   if (item.ask === 'choose') {
     const questions = item.questions ?? []
-    // 依頼が書き直されて消えた選択肢は、選んでいないものとして扱う
-    const picks = Object.fromEntries(
-      questions.flatMap((q) => {
-        const label = draft.picks?.[q.name]
-        return label && q.options.some((o) => o.label === label) ? [[q.name, label]] : []
-      })
-    )
+    const picks = picksOf(key, item)
     const ready = note !== '' || (questions.length > 0 && questions.every((q) => picks[q.name]))
+    const submit = () => {
+      const last = typedNote()
+      return send(store, item, 'choose', { picks: picksOf(key, item), ...(last ? { note: last } : {}) })
+    }
     return (
       <Stack gap="md">
         {questions.length === 0 ? <Text muted>{WORDS.noQuestions}</Text> : null}
         {questions.map((q) => (
-          <Choice key={q.name} q={q} value={picks[q.name]} onPick={(label) => patch(key, item, { picks: { ...picks, [q.name]: label } })} />
+          <Choice key={q.name} q={q} picked={pickedIn(picks, q.name)} onPick={(label, on) => pick(key, item, q, label, on)} />
         ))}
         {field(WORDS.note, WORDS.noteExample)}
         <Row justify="end">
-          <Button size="sm" disabled={off || !ready} onPress={() => send(store, item, 'choose', { picks, ...(note ? { note } : {}) })}>
+          <Button size="sm" disabled={off || !ready} onPress={submit}>
             {WORDS.choose}
           </Button>
         </Row>
@@ -328,6 +396,10 @@ function Answer({ store, item }: { store: Store; item: Item }) {
   }
 
   if (item.kind === 'R') {
+    const submit = () => {
+      const last = typedNote()
+      return last ? send(store, item, 'reply', { note: last }) : send(store, item, 'seen')
+    }
     return (
       <Stack gap="sm">
         {field(WORDS.reply, WORDS.replyExample)}
@@ -335,7 +407,7 @@ function Answer({ store, item }: { store: Store; item: Item }) {
           <Button variant="ghost" size="sm" disabled={off} onPress={() => send(store, item, 'detail')}>
             {WORDS.detail}
           </Button>
-          <Button size="sm" disabled={off} onPress={() => (note ? send(store, item, 'reply', { note }) : send(store, item, 'seen'))}>
+          <Button size="sm" disabled={off} onPress={submit}>
             {note ? WORDS.replySend : WORDS.seen}
           </Button>
         </Row>
@@ -406,7 +478,7 @@ function Detail({ store, item, value }: { store: Store; item: Item; value: Snaps
           </Row>
         </Stack>
       ) : (
-        <Answer store={store} item={item} />
+        <Answer key={nameOf(key, item)} store={store} item={item} />
       )}
       <Row gap="xs" justify="between" align="center">
         <Text muted size="xs">

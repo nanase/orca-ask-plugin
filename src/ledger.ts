@@ -2,7 +2,7 @@
 // 形を変えるときは、あちらとこちらの両方を直す。
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
-import { isUrgent, type Action, type Item, type Priority, type Question, type Reply } from './protocol'
+import { isUrgent, pickedIn, type Action, type Item, type Picks, type Priority, type Question, type Reply } from './protocol'
 
 /** パネルに出す種類。cleanup（VS Code で人がセッションを閉じるもの）は Orca では使わないので出さない */
 const KINDS = new Set(['U', 'merge', 'close', 'R'])
@@ -68,12 +68,17 @@ export function readQuestions(json: string | undefined): Question[] {
   const out: Question[] = []
   for (const q of value as Partial<Question>[]) {
     if (typeof q?.name !== 'string' || !Array.isArray(q.options)) continue
+    const multiple = q.multiple === true
     const options = q.options
       .filter((o) => typeof o?.label === 'string' && o.label)
-      .map((o) => ({ label: clip(o.label, LINE), ...(typeof o.text === 'string' ? { text: clip(o.text, LINE) } : {}) }))
+      .map((o) => ({
+        label: clip(o.label, LINE),
+        ...(typeof o.text === 'string' ? { text: clip(o.text, LINE) } : {}),
+        ...(multiple && o.exclusive === true ? { exclusive: true } : {})
+      }))
     if (options.length === 0) continue
     const recommend = options.find((o) => o.label === q.recommend)?.label
-    out.push({ name: clip(q.name, LINE), ...(recommend ? { recommend } : {}), options })
+    out.push({ name: clip(q.name, LINE), ...(multiple ? { multiple } : {}), ...(recommend ? { recommend } : {}), options })
   }
   return out
 }
@@ -180,9 +185,9 @@ export function readItems(store: string): Item[] {
   return items.sort(byPriority)
 }
 
-/** 選んだものを「試作 C・ページ名 未選択」の形にする */
-function picksText(item: Item, picks: Record<string, string> = {}): string {
-  return (item.questions ?? []).map((q) => `${q.name} ${picks[q.name] ?? '未選択'}`).join('・')
+/** 選んだものを「試作 C・カード A と C・ページ名 未選択」の形にする */
+function picksText(item: Item, picks?: Picks): string {
+  return (item.questions ?? []).map((q) => `${q.name} ${pickedIn(picks, q.name).join(' と ') || '未選択'}`).join('・')
 }
 
 /** 答えとして足りないところ、または選択肢と合わないところ。無ければ null */
@@ -192,12 +197,17 @@ export function problem(item: Item, action: Action, reply: Reply = {}): string |
   if (action === 'reply' && !note) return '返信を書いてください'
   if (action !== 'choose') return null
   const questions = item.questions ?? []
-  for (const [name, label] of Object.entries(reply.picks ?? {})) {
-    if (!questions.find((q) => q.name === name)?.options.some((o) => o.label === label)) {
-      return `「${name} ${label}」は選択肢にありません。依頼が書き直された可能性があります`
-    }
+  for (const name of Object.keys(reply.picks ?? {})) {
+    const q = questions.find((x) => x.name === name)
+    const labels = pickedIn(reply.picks, name)
+    const unknown = labels.find((label) => !q?.options.some((o) => o.label === label))
+    if (unknown !== undefined) return `「${name} ${unknown}」は選択肢にありません。依頼が書き直された可能性があります`
+    if (labels.length < 2) continue
+    if (!q?.multiple) return `「${name}」で選べるのは 1 つだけです。依頼が書き直された可能性があります`
+    const alone = q.options.find((o) => o.exclusive && labels.includes(o.label))
+    if (alone) return `「${name}」の「${alone.label}」は、ほかの選択肢と一緒に選べません`
   }
-  const all = questions.length > 0 && questions.every((q) => reply.picks?.[q.name])
+  const all = questions.length > 0 && questions.every((q) => pickedIn(reply.picks, q.name).length > 0)
   return all || note ? null : 'すべての項目を選ぶか、自由記述を書いてください'
 }
 

@@ -13,7 +13,7 @@ export default defineCheck({
   choose: { requests, persisted: { plugin: { opened: choose } } },
   picked: { requests, persisted: { plugin: { opened: choose, drafts: { [choose]: draft } } } },
   sent: {
-    requests: { 'items.list': { ...sample, sent: { [choose]: 1 }, answers: { [choose]: `試作 C・ページ名 ア・説明文 1・カード B。自由記述: ${NOTE}` } } },
+    requests: { 'items.list': { ...sample, sent: { [choose]: 1 }, answers: { [choose]: `試作 C・ページ名 ア・説明文 1・カード A と C。自由記述: ${NOTE}` } } },
     persisted: { plugin: { opened: choose } }
   },
   approve: { requests, persisted: { plugin: { opened: `${SITE}#U12` } } },

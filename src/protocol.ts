@@ -5,10 +5,15 @@ export type Priority = 'urgent' | 'soon' | 'anytime'
 /** 選ぶ項目 1 つ。text のある選択肢は、文そのものを読んで選ぶもの */
 export type Question = {
   name: string
+  /** いくつでも選べる。無ければ 1 つだけ選ぶ */
+  multiple?: boolean
   /** おすすめの選択肢の label */
   recommend?: string
-  options: { label: string; text?: string }[]
+  options: Option[]
 }
+
+/** exclusive は、multiple の項目で、ほかの選択肢と一緒に選べないもの（「全て不採用」など） */
+export type Option = { label: string; text?: string; exclusive?: boolean }
 
 /** 台帳の未解決の項目 1 件。hq スキルの ledger.sh が書くファイルの frontmatter から読む */
 export type Item = {
@@ -73,8 +78,17 @@ export type Snapshot = {
  */
 export type Action = 'done' | 'withdraw' | 'detail' | 'ok' | 'fix' | 'choose' | 'seen' | 'reply'
 
-/** 人が選んだものと書いたもの。picks は項目の name → 選択肢の label */
-export type Reply = { picks?: Record<string, string>; note?: string }
+/** 項目の name → 選んだ選択肢の label。multiple の項目は配列 */
+export type Picks = Record<string, string | string[]>
+
+/** 人が選んだものと書いたもの */
+export type Reply = { picks?: Picks; note?: string }
+
+/** 項目 1 つで選んだ label */
+export function pickedIn(picks: Picks | undefined, name: string): string[] {
+  const value = picks?.[name]
+  return value ? [value].flat() : []
+}
 
 declare module 'orca' {
   interface PluginRequests {
