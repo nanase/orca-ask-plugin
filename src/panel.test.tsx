@@ -6,10 +6,10 @@ import { APP, PICKS, sample, SITE } from './sample'
 
 const { WORDS } = panel
 
-/** 送った中身を sent に控えるホスト。answer は items.send の返事 */
-function host(sent: unknown[], snapshot: Snapshot = sample, answer = { ok: true, message: '知らせました' }) {
+/** 送った中身を sent に、タブで開いた URL を pages に控えるホスト。answer は items.send の返事 */
+function host(sent: unknown[], snapshot: Snapshot = sample, answer = { ok: true, message: '知らせました' }, pages: string[] = [], opens: () => boolean = () => true, outside: () => boolean = () => true) {
   return mockHost({
-    results: { 'shell.openExternal': { opened: true } },
+    results: { 'shell.openExternal': () => ({ opened: outside() }) },
     requests: {
       'items.list': () => snapshot,
       'items.send': (input) => {
@@ -19,6 +19,10 @@ function host(sent: unknown[], snapshot: Snapshot = sample, answer = { ok: true,
       'items.hide': (input) => {
         sent.push(input)
         return snapshot
+      },
+      'page.open': ({ url }) => {
+        pages.push(url)
+        return { ok: opens() }
       }
     }
   })
@@ -35,7 +39,8 @@ async function close(view: TestPanel) {
 const open = (view: TestPanel, title: RegExp) => view.press({ role: 'button', text: title })
 
 test('一覧に優先度と理由、急ぎの件数を出し、ページを直に開ける', async () => {
-  const h = host([])
+  const pages: string[] = []
+  const h = host([], sample, undefined, pages)
   const view = await mount(panel, { host: h })
   assert.ok(view.find({ text: /U13 試作とページ名などの選択/ }))
   assert.ok(view.find({ text: 'S41 が答えを待って停止' }))
@@ -45,7 +50,8 @@ test('一覧に優先度と理由、急ぎの件数を出し、ページを直�
   assert.ok(view.find({ text: /3 件 · 急ぎ 2 件/ }))
   assert.ok(view.find({ text: /5 件 · 急ぎ 1 件/ }))
   await view.press({ label: 'PR を開く' })
-  assert.deepEqual(h.callsOf('shell.openExternal'), [{ url: 'https://github.com/example/myapp/pull/103' }])
+  assert.deepEqual(pages, ['https://github.com/example/myapp/pull/103'])
+  assert.deepEqual(h.callsOf('shell.openExternal'), [])
   await view.toggle({ label: WORDS.showReports })
   assert.equal(view.find({ text: /空状態の文言/ }), null)
   await close(view)
@@ -53,10 +59,14 @@ test('一覧に優先度と理由、急ぎの件数を出し、ページを直�
 
 test('案の選択は、全部選ぶまで送れない。選んだものと自由記述を一緒に送る', async () => {
   const sent: unknown[] = []
-  const h = host(sent)
+  const pages: string[] = []
+  const h = host(sent, sample, undefined, pages)
   const view = await mount(panel, { host: h })
   await open(view, /U13/)
   await view.press({ text: '確認ページを開く' })
+  assert.deepEqual(pages, ['https://example.com/compare'])
+  assert.deepEqual(h.callsOf('shell.openExternal'), [])
+  await view.press({ label: WORDS.openOutside })
   assert.deepEqual(h.callsOf('shell.openExternal'), [{ url: 'https://example.com/compare' }])
   // 文を選ぶ項目は、押す前から全部の文が読める
   for (const text of ['道具の一覧', '道具箱', 'すべての道具']) assert.ok(JSON.stringify(view.tree()).includes(text), text)
@@ -89,6 +99,32 @@ test('案の選択は、全部選ぶまで送れない。選んだものと自�
   assert.ok(view.find({ text: WORDS.choose }))
   await view.press({ text: WORDS.back })
   assert.ok(view.find({ text: /3 件 · 急ぎ 1 件/ }))
+  await close(view)
+})
+
+test('Orca のタブで開けなければ知らせて、外のブラウザで開くボタンを出す', async () => {
+  let works = false
+  let agreed = false
+  const h = host([], sample, undefined, [], () => works, () => agreed)
+  const view = await mount(panel, { host: h })
+  const failed = () => view.find({ type: 'Callout', text: new RegExp(WORDS.openFailed) })
+  await view.press({ label: 'PR を開く' })
+  assert.ok(failed())
+  // Orca の確認で取り消したら、もう一度押せるように残す
+  await view.press({ text: WORDS.openOutside })
+  assert.ok(failed())
+  agreed = true
+  await view.press({ text: WORDS.openOutside })
+  assert.deepEqual(h.callsOf('shell.openExternal').at(-1), { url: 'https://github.com/example/myapp/pull/103' })
+  assert.equal(failed(), null)
+
+  await open(view, /U12/)
+  assert.equal(failed(), null)
+  await view.press({ text: '確認ページを開く' })
+  assert.ok(failed())
+  works = true
+  await view.press({ text: '確認ページを開く' })
+  assert.equal(failed(), null)
   await close(view)
 })
 

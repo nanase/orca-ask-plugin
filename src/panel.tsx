@@ -33,6 +33,9 @@ import {
 } from 'orca'
 import { isUrgent, pickedIn, type Action, type Item, type Picks, type Priority, type Question, type Reply, type Snapshot, type Store } from './protocol'
 
+/** ページが開くのを待つ時間。タブの操作が遅いときに、失敗を知らせた後でタブが開かないよう長く取る */
+const OPEN_MS = 60_000
+
 /** 画面の文言。何も無いときの文言は、案を並べて B 案（対応待ち）に決めた */
 export const WORDS = {
   title: 'Ask & TODO',
@@ -70,6 +73,8 @@ export const WORDS = {
   count: (n: number, urgent: number) => (urgent > 0 ? `${n} 件 · 急ぎ ${urgent} 件` : `${n} 件`),
   hidden: (n: number) => `非表示 ${n} 件`,
   unhideAll: 'すべて表示',
+  openFailed: 'Orca のタブで開けませんでした',
+  openOutside: 'ブラウザで開く',
   noHq: 'HQ の宛先がまだありません。HQ が orca.sh status を流すと送れるようになります。'
 }
 
@@ -98,6 +103,8 @@ const snapshot = atom<Snapshot | null>(null)
 const result = atom<{ ok: boolean; title: string; message: string } | null>(null)
 /** 送っている途中の項目（保管先#ID）と、送っている中身 */
 const sending = atom<Record<string, Action>>({})
+/** ページを Orca のタブで開けなかった項目（保管先#ID → true） */
+const unopened = atom<Record<string, boolean>>({})
 /** 開いている項目（保管先#ID）。null なら一覧。パネルを閉じても、答えかけの依頼へ戻る */
 const opened = atom<string | null>('opened', null, { persist: 'plugin' })
 /** 送信済みの答えを送り直そうとしている項目（保管先#ID） */
@@ -163,6 +170,7 @@ function pick(key: string, item: Item, q: Question, label: string, on = true): v
 function show(key: string | null): void {
   set(result, null)
   set(redoing, null)
+  set(unopened, {})
   set(opened, key)
 }
 
@@ -196,9 +204,18 @@ async function send(store: Store, item: Item, action: Action, reply?: Reply): Pr
   }
 }
 
-async function openUrl(url: string): Promise<void> {
+/** ページを Orca のタブで開く。開けなければ、その項目に知らせを出す */
+async function openPage(key: string, url: string): Promise<void> {
+  update(unopened, (now) => ({ ...now, [key]: false }))
+  const { ok } = await plugin.request('page.open', { url }, { timeoutMs: OPEN_MS }).catch(() => ({ ok: false }))
+  if (!ok) update(unopened, (now) => ({ ...now, [key]: true }))
+}
+
+/** ページを Orca の外の、既定のブラウザで開く */
+async function openOutside(key: string, url: string): Promise<void> {
   try {
-    await shell.openExternal(url)
+    const { opened: done } = await shell.openExternal(url)
+    if (done) update(unopened, (now) => ({ ...now, [key]: false }))
   } catch (error) {
     set(result, { ok: false, title: 'ページを開けません', message: `${url}: ${(error as Error).message}` })
   }
@@ -247,21 +264,37 @@ function Status({ item, sent }: { item: Item; sent: boolean }) {
   )
 }
 
+/** Orca のタブで開けなかった知らせと、外のブラウザで開くボタン */
+function OpenFailed({ at, url }: { at: string; url: string }) {
+  if (!read(unopened)[at]) return null
+  return (
+    <Callout tone="danger" icon="error" title={WORDS.openFailed}>
+      <Button variant="outline" size="sm" icon="open-external" onPress={() => openOutside(at, url)}>
+        {WORDS.openOutside}
+      </Button>
+    </Callout>
+  )
+}
+
 /** 一覧の 1 件。押すと答える画面を開き、右端のボタンでページを直に開く */
 function ItemLine({ store, item, sent }: { store: Store; item: Item; sent: boolean }) {
   const look = lookOf(item)
+  const key = keyOf(store, item)
   const { url } = item
   return (
-    <Row gap="none" align="start">
-      <Box grow>
-        <List label={item.title}>
-          <ListItem title={item.id.startsWith(`${item.kind}-`) ? item.title : `${item.id} ${item.title}`} icon={look.icon} onPress={() => show(keyOf(store, item))}>
-            <Status item={item} sent={sent} />
-          </ListItem>
-        </List>
-      </Box>
-      {url ? <IconButton icon="open-external" label={look.open} variant="ghost" size="sm" onPress={() => openUrl(url)} /> : null}
-    </Row>
+    <Stack gap="xs">
+      <Row gap="none" align="start">
+        <Box grow>
+          <List label={item.title}>
+            <ListItem title={item.id.startsWith(`${item.kind}-`) ? item.title : `${item.id} ${item.title}`} icon={look.icon} onPress={() => show(key)}>
+              <Status item={item} sent={sent} />
+            </ListItem>
+          </List>
+        </Box>
+        {url ? <IconButton icon="link" label={look.open} variant="ghost" size="sm" onPress={() => openPage(key, url)} /> : null}
+      </Row>
+      {url ? <OpenFailed at={key} url={url} /> : null}
+    </Stack>
   )
 }
 
@@ -451,9 +484,13 @@ function Detail({ store, item, value }: { store: Store; item: Item; value: Snaps
       {item.about ? <Text>{item.about}</Text> : null}
       {url ? (
         <Stack gap="xs">
-          <Button variant="outline" size="sm" icon="open-external" onPress={() => openUrl(url)}>
-            {lookOf(item).open}
-          </Button>
+          <Row gap="xs" align="center">
+            <Button variant="outline" size="sm" icon="link" onPress={() => openPage(key, url)}>
+              {lookOf(item).open}
+            </Button>
+            <IconButton icon="open-external" label={WORDS.openOutside} variant="ghost" size="sm" onPress={() => openOutside(key, url)} />
+          </Row>
+          <OpenFailed at={key} url={url} />
           <Text muted size="xs" truncate>
             {url.replace(/^https?:\/\//, '')}
           </Text>

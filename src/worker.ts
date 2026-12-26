@@ -5,10 +5,12 @@ import { execFile } from 'node:child_process'
 import { existsSync, watch, type FSWatcher } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { fit, isAsk, notice, problem, readHq, readItems, storeOf, summary } from './ledger'
+import { fit, httpUrl, isAsk, notice, problem, readHq, readItems, storeOf, summary } from './ledger'
 import type { Snapshot, Store } from './protocol'
 
 const POLL_MS = 10_000
+/** タブの操作 1 回を待つ時間。パネルが待つ OPEN_MS より先に終わらせる */
+const TAB_MS = 10_000
 const SENT = 'sent'
 const HIDDEN = 'hidden'
 const ANSWERS = 'answers'
@@ -25,22 +27,38 @@ function orcaCli(): string {
   return existsSync(mac) ? mac : 'orca'
 }
 
-/** HQ のチャットへ送る。宛先は orca_session_id:<ID> の形で受け、ID だけを渡す */
-function send(hq: string, text: string): Promise<void> {
-  const id = hq.replace(/^orca_session_id:/, '')
+/** orca の CLI を呼び、答えの result を返す。シェルを通さないので、引数の中の記号は解釈されない */
+function runOrca(args: string[], timeout = 30_000): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
-    execFile(orcaCli(), ['agent', 'send', id, text, '--json'], { timeout: 30_000 }, (error, stdout, stderr) => {
-      if (error) return reject(new Error(stderr.trim() || error.message))
+    execFile(orcaCli(), [...args, '--json'], { timeout, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      let answer: { ok?: boolean; result?: Record<string, unknown>; error?: { message?: string } } | null = null
       try {
-        const answer = JSON.parse(stdout)
-        if (answer.ok) return resolve()
-        reject(new Error(answer.error?.message ?? stdout))
+        answer = JSON.parse(stdout)
       } catch {
-        reject(new Error(stdout || 'orca agent send の結果を読めません'))
+        // CLI を起動できないときなどは JSON が出ない
       }
+      if (!error && answer?.ok) return resolve(answer.result ?? {})
+      reject(new Error(answer?.error?.message || stderr.trim() || error?.message || stdout || 'orca の結果を読めません'))
     })
   })
 }
+
+/** HQ のチャットへ送る。宛先は orca_session_id:<ID> の形で受け、ID だけを渡す */
+async function send(hq: string, text: string): Promise<void> {
+  await runOrca(['agent', 'send', hq.replace(/^orca_session_id:/, ''), text])
+}
+
+/** URL を、ワークスペース id の Orca のタブで開く。同じ URL のタブがあれば、それを前に出す */
+async function openTab(id: string, url: string): Promise<void> {
+  const at = ['--worktree', /^(identity|folder):/.test(id) ? id : `id:${id}`]
+  const { tabs } = (await runOrca(['tab', 'list', ...at], TAB_MS)) as { tabs?: { browserPageId: string; url: string }[] }
+  const same = tabs?.find((tab) => httpUrl(tab.url) === url)
+  const act = same ? ['switch', '--page', same.browserPageId] : ['create', '--url', url]
+  await runOrca(['tab', ...act, ...at, '--focus'], TAB_MS)
+}
+
+/** タブを 1 つずつ開く。続けて押したときに、同じ URL のタブを 2 つ作らないためである */
+let opening: Promise<unknown> = Promise.resolve()
 
 /** 保存先の読み書きを 1 つずつ進める。続けて答えたときに、先の印を後の書き込みで消さないためである */
 let queue: Promise<unknown> = Promise.resolve()
@@ -184,6 +202,23 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('items.hide', async ({ store, id, hidden }) => {
     await mark(orca, HIDDEN, `${store}#${id}`, hidden ? Date.now() : null)
     return refresh(true)
+  })
+
+  orca.panels.handle('page.open', async ({ url: given }) => {
+    const url = httpUrl(given)
+    if (!url) return { ok: false }
+    try {
+      // 順番を待つ間に切り替えられても、押したときのワークスペースに開く
+      const id = (await orca.host.call('workspace.readContext', {}))?.workspaceId
+      if (!id) throw new Error('前に出ているワークスペースがありません')
+      const run = opening.then(() => openTab(id, url))
+      opening = run.catch(() => undefined)
+      await run
+      return { ok: true }
+    } catch (error) {
+      orca.log(`page.open ${url}: ${(error as Error).message}`)
+      return { ok: false }
+    }
   })
 
   timer = setInterval(() => {

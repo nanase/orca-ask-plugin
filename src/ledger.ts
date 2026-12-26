@@ -47,7 +47,11 @@ function clip(text: string, max: number): string {
 
 /** http と https の URL だけを通す */
 export function webUrl(value: string | undefined): string | undefined {
-  if (!value || value.length > 1000) return undefined
+  return value && value.length <= 1000 ? httpUrl(value) : undefined
+}
+
+/** http か https の URL をそろえた形で返す。日本語を含む URL は、この形にすると長くなる */
+export function httpUrl(value: string): string | undefined {
   try {
     const url = new URL(value)
     return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : undefined

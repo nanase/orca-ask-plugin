@@ -101,6 +101,8 @@ declare module 'orca' {
     }
     /** 項目をこのパネルでだけ隠す。hidden が false なら隠すのをやめる。台帳は変えない */
     'items.hide': { input: { store: string; id: string; hidden: boolean }; output: Snapshot }
+    /** ページを Orca のタブで開く。開くのは http と https だけ */
+    'page.open': { input: { url: string }; output: { ok: boolean } }
   }
   interface PluginPanelEvents {
     /** 一覧が変わった */

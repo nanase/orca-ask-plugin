@@ -1,5 +1,5 @@
 // src/worker.ts の activate(orca) を、テスト用のホストと一時フォルダの台帳で動かす。
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -27,10 +27,11 @@ function workspace(hq?: string): { root: string; store: string } {
   return { root, store }
 }
 
-function host(root: string, storage: Record<string, Record<string, number | string>> = {}) {
+function host(root: string, storage: Record<string, Record<string, number | string>> = {}, workspaceId?: string) {
   return mockHost({
     storage,
     results: {
+      'workspace.readContext': workspaceId ? { workspaceId, branch: 'main', displayName: 'main', terminals: [] } : null,
       'workspace.list': {
         workspaces: [
           { id: 'w1', kind: 'worktree', name: 'main', project: 'myapp', path: root, branch: 'main', hostId: 'local' },
@@ -233,24 +234,104 @@ test('子が止まっている報告は、いつでもの優先度が付いて�
   }
 })
 
-test('続けて 2 件に答えても、両方の印が残る', async () => {
-  const { root, store } = workspace('orca_session_id:abc')
+/** orca の CLI の代わりを置いて body を動かす。script は sh で、$log に書いた行を calls() で読める */
+async function withCli(root: string, script: string, body: (calls: () => string[]) => Promise<void>): Promise<void> {
   const cli = join(root, 'orca')
-  // U10 の送信だけを遅らせ、後から送った U2 と書き込みの順を入れ替える
-  writeFileSync(cli, '#!/bin/sh\ncase "$4" in U10*) sleep 0.3 ;; esac\necho \'{"ok":true}\'\n')
+  const log = join(root, 'calls.log')
+  writeFileSync(log, '')
+  writeFileSync(cli, `#!/bin/sh\nlog='${log}'\n${script}\n`)
   chmodSync(cli, 0o755)
   const before = process.env.ORCA_CLI_COMMAND
   process.env.ORCA_CLI_COMMAND = cli
-  const worker = await mountWorker(main, { host: host(root) })
   try {
-    const answers = await Promise.all(['U10', 'U2'].map((id) => worker.request('items.send', { store, id, action: 'done' })))
-    assert.deepEqual(answers.map((a) => a.ok), [true, true])
-    const { sent, answers: texts } = await worker.request('items.list')
-    assert.deepEqual(Object.keys(sent).sort(), [`${store}#U10`, `${store}#U2`])
-    assert.deepEqual(Object.keys(texts).sort(), [`${store}#U10`, `${store}#U2`])
+    await body(() => readFileSync(log, 'utf8').split('\n').filter(Boolean))
   } finally {
     if (before === undefined) delete process.env.ORCA_CLI_COMMAND
     else process.env.ORCA_CLI_COMMAND = before
+  }
+}
+
+/** 引数を 1 つずつ [ ] で囲んで控え、作ったタブを tab list の答えに足していく CLI */
+const TABS = `
+line=''; for a in "$@"; do line="$line[$a]"; done; echo "$line" >> "$log"
+case "$2" in
+  list) echo "{\\"ok\\":true,\\"result\\":{\\"tabs\\":[$(cat "$log.tabs" 2>/dev/null)]}}" ;;
+  create) sleep 0.1; printf '{"browserPageId":"p1","url":"%s"}' "$4" > "$log.tabs"; echo '{"ok":true,"result":{"browserPageId":"p1"}}' ;;
+  *) echo '{"ok":true,"result":{}}' ;;
+esac`
+
+test('ページを前に出ているワークスペースのタブで開き、同じ URL をもう一度押したらそのタブを前に出す', async () => {
+  const { root } = workspace('orca_session_id:abc')
+  const worker = await mountWorker(main, { host: host(root, {}, 'repo::/tmp/a b') })
+  // 日本語は、そろえた形にすると 1000 字を超える
+  const url = new URL(`https://example.com/?a=$(id)&b=1;2&q=${'あ'.repeat(120)}`).href
+  try {
+    await withCli(root, TABS, async (calls) => {
+      // 続けて押しても、タブは 1 つしか作らない
+      const answers = await Promise.all([worker.request('page.open', { url }), worker.request('page.open', { url })])
+      assert.deepEqual(answers, [{ ok: true }, { ok: true }])
+      const at = '[--worktree][id:repo::/tmp/a b]'
+      assert.deepEqual(calls(), [
+        `[tab][list]${at}[--json]`,
+        `[tab][create][--url][${url}]${at}[--focus][--json]`,
+        `[tab][list]${at}[--json]`,
+        `[tab][switch][--page][p1]${at}[--focus][--json]`
+      ])
+    })
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('前に出ているワークスペースが無ければ、CLI を呼ばずに ok: false を返す', async () => {
+  const { root } = workspace('orca_session_id:abc')
+  const worker = await mountWorker(main, { host: host(root) })
+  try {
+    await withCli(root, TABS, async (calls) => {
+      assert.deepEqual(await worker.request('page.open', { url: 'https://example.com/' }), { ok: false })
+      assert.deepEqual(calls(), [])
+    })
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('CLI が断ったら ok: false を返し、http と https のほかは CLI へ渡さない', async () => {
+  const { root } = workspace('orca_session_id:abc')
+  const url = 'https://example.com/'
+  const worker = await mountWorker(main, { host: host(root, {}, 'folder:f1') })
+  try {
+    await withCli(root, 'echo "$4" >> "$log"; echo \'{"ok":false,"error":{"message":"selector_not_found"}}\'; exit 1', async (calls) => {
+      for (const bad of ['file:///etc/hosts', 'javascript:alert(1)', '--help']) assert.deepEqual(await worker.request('page.open', { url: bad }), { ok: false })
+      assert.deepEqual(calls(), [])
+      assert.deepEqual(await worker.request('page.open', { url }), { ok: false })
+      assert.deepEqual(calls(), ['folder:f1'])
+    })
+    // 開けなかった後も、次は開ける
+    await withCli(root, TABS, async () => assert.deepEqual(await worker.request('page.open', { url }), { ok: true }))
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('続けて 2 件に答えても、両方の印が残る', async () => {
+  const { root, store } = workspace('orca_session_id:abc')
+  // U10 の送信だけを遅らせ、後から送った U2 と書き込みの順を入れ替える
+  const slow = 'case "$4" in U10*) sleep 0.3 ;; esac\necho \'{"ok":true}\''
+  const worker = await mountWorker(main, { host: host(root) })
+  try {
+    await withCli(root, slow, async () => {
+      const answers = await Promise.all(['U10', 'U2'].map((id) => worker.request('items.send', { store, id, action: 'done' })))
+      assert.deepEqual(answers.map((a) => a.ok), [true, true])
+      const { sent, answers: texts } = await worker.request('items.list')
+      assert.deepEqual(Object.keys(sent).sort(), [`${store}#U10`, `${store}#U2`])
+      assert.deepEqual(Object.keys(texts).sort(), [`${store}#U10`, `${store}#U2`])
+    })
+  } finally {
     await worker.deactivate()
     rmSync(root, { recursive: true, force: true })
   }
