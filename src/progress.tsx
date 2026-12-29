@@ -291,6 +291,8 @@ function Fold({ at, task, ratio }: { at: At; task: Task; ratio: boolean }) {
   const children = task.children ?? []
   const ends = children.filter((t) => !t.children)
   const lines = LIST.flatMap((s) => ends.filter((t) => t.state === s))
+  // 行にしなかった分も、状態ごとの件数は出す。上の段の件数と合わせられるようにするためである
+  const hidden = LIST.map((s) => [s, lines.slice(at.limits.lines).filter((t) => t.state === s).length + (task.more?.[s] ?? 0)] as const).filter(([, n]) => n > 0)
   const yours = countOf([task], 'you')
   // 動いているものがあるまとまりは、初めから開いておく
   const open = isOpen(id, LIST.some((s) => countOf([task], s) > 0))
@@ -304,10 +306,12 @@ function Fold({ at, task, ratio }: { at: At; task: Task; ratio: boolean }) {
           {lines.slice(0, at.limits.lines).map((t) => (
             <Line key={t.id} at={at} task={t} />
           ))}
-          {lines.length > at.limits.lines ? (
-            <Text size="sm" muted>
-              {WORDS.rest(lines.length - at.limits.lines)}
-            </Text>
+          {hidden.length > 0 ? (
+            <Box paddingX="sm" paddingY="xs">
+              <Text size="sm" muted>
+                {`${WORDS.rest(hidden.reduce((n, [, m]) => n + m, 0))}（${hidden.map(([s, n]) => `${LOOK[s].label} ${n}`).join('・')}）`}
+              </Text>
+            </Box>
           ) : null}
           {children
             .filter((t) => t.children)
@@ -319,9 +323,8 @@ function Fold({ at, task, ratio }: { at: At; task: Task; ratio: boolean }) {
                 </Box>
               </Row>
             ))}
-          {[...LIST.filter((s) => task.more?.[s]), 'todo' as const, 'done' as const].map((s) => (
-            <Rest key={s} id={id} at={at} task={LIST.includes(s) ? { ...task, children: [] } : task} state={s} />
-          ))}
+          <Rest id={id} at={at} task={task} state="todo" />
+          <Rest id={id} at={at} task={task} state="done" />
         </Stack>
         ) : null}
       </Collapsible>

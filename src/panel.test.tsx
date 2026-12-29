@@ -1,7 +1,7 @@
 // `orca plugin test .` が、Orca と同じ実行環境と確かめを使って Node で走らせる。
 import { afterEach, assert, mockHost, mount as mountPanel, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
-import type { Progress, Snapshot, State, Task } from './protocol'
+import { countOf, type Progress, type Snapshot, type State, type Task } from './protocol'
 import { percents, READ_MS, WORDS as PROGRESS } from './progress'
 import { APP, PICKS, progress, sample, SITE } from './sample'
 
@@ -557,4 +557,21 @@ test('読めなかったプロジェクトの開閉は、ほかを開閉して�
   // もう無いタスクの分は捨てる
   assert.equal(kept[`${SITE}#T999`], undefined)
   await close(view)
+})
+
+test('行にしなかったタスクは、状態ごとの件数で出す', async () => {
+  const inside = (n: number): Task[] => Array.from({ length: n }, (_, i) => ({ id: `T${i + 10}`, title: `タスク ${i}`, state: i < 3 ? 'you' : i % 2 ? 'working' : 'idle' }))
+  for (const [n, more] of [[2, { working: 4, idle: 1 }], [1000, { working: 4 }]] as const) {
+    const children = inside(n)
+    const group: Task = { id: 'T1', title: 'まとまり', state: 'todo', children, more }
+    const { view } = await inProgress([{ path: SITE, project: 'site', groups: [group], loose: [], at: 1, stale: false }])
+    const text = view.findAll({ type: 'Text' }).map((t) => t.text).find((t) => t.startsWith('ほか '))
+    const total = Number(text?.match(/^ほか (\d+) 件/)?.[1])
+    const each = [...(text ?? '').matchAll(/(あなたの番|作業中|待機中) (\d+)/g)].map((m) => Number(m[2]))
+    assert.equal(each.reduce((a, b) => a + b, 0), total, text)
+    const lines = view.findAll({ type: 'ListItem' }).length
+    assert.equal(lines + total, countOf([group]), `${lines} 行と ${text}`)
+    if (n === 2) assert.equal(text, 'ほか 5 件（作業中 4・待機中 1）')
+    await close(view)
+  }
 })

@@ -84,12 +84,15 @@ function mark(orca: OrcaWorkerApi, key: string, id: string, value: number | stri
  */
 function marks<T extends number | string>(orca: OrcaWorkerApi, key: string, live: Set<string>): Promise<Record<string, T>> {
   return oneByOne(async () => {
-    const saved = ((await orca.storage.get(key)) ?? {}) as Record<string, T>
-    const kept = Object.fromEntries(Object.entries(saved).filter(([k]) => live.has(k)))
-    if (Object.keys(kept).length !== Object.keys(saved).length) await orca.storage.set(key, kept)
+    const before = ((await orca.storage.get(key)) ?? {}) as Record<string, T>
+    const kept = Object.fromEntries(Object.entries(before).filter(([k]) => live.has(k)))
+    if (Object.keys(kept).length !== Object.keys(before).length) await orca.storage.set(key, kept)
     return kept
   })
 }
+
+/** 保存した印をそのまま読む */
+const saved = (orca: OrcaWorkerApi, key: string) => oneByOne(async () => ((await orca.storage.get(key)) ?? {}) as Record<string, number | string>)
 
 type Workspace = Awaited<ReturnType<typeof listWorkspaces>>[number]
 
@@ -115,7 +118,7 @@ function realpath(path: string): string {
 /** このマシンのファイルしか読めない。SSH やペアリングした接続先のワークスペースは飛ばす */
 const isLocal = (w: Workspace) => !w.hostId || w.hostId === 'local'
 
-async function collect(orca: OrcaWorkerApi, workspaces: Workspace[]): Promise<Snapshot> {
+function readStores(workspaces: Workspace[]): Store[] {
   const stores = new Map<string, Store>()
   for (const w of workspaces) {
     if (!isLocal(w)) continue
@@ -124,10 +127,15 @@ async function collect(orca: OrcaWorkerApi, workspaces: Workspace[]): Promise<Sn
     const project = w.project || basename(dirname(dirname(path)))
     stores.set(path, { path, project, hq: readHq(path), items: readItems(path) })
   }
-  fit([...stores.values()].flatMap((s) => s.items))
-  const live = new Set([...stores.values()].flatMap((s) => s.items.map((i) => `${s.path}#${i.id}`)))
+  return [...stores.values()]
+}
+
+async function collect(orca: OrcaWorkerApi, workspaces: Workspace[]): Promise<Snapshot> {
+  const stores = readStores(workspaces)
+  fit(stores.flatMap((s) => s.items))
+  const live = new Set(stores.flatMap((s) => s.items.map((i) => `${s.path}#${i.id}`)))
   return {
-    stores: [...stores.values()],
+    stores,
     sent: await marks(orca, SENT, live),
     hidden: await marks(orca, HIDDEN, live),
     answers: await marks(orca, ANSWERS, live)
@@ -137,10 +145,11 @@ async function collect(orca: OrcaWorkerApi, workspaces: Workspace[]): Promise<Sn
 /** 保管先ごとの進捗。タスクも子も無い保管先は入れない */
 async function collectProgress(orca: OrcaWorkerApi): Promise<Progress[]> {
   const workspaces = await listWithStatus(orca)
-  const { stores, sent, hidden } = await collect(orca, workspaces)
+  // 印の片付けは items.list の側に任せ、ここでは読むだけにする
+  const [sent, hidden] = [await saved(orca, SENT), await saved(orca, HIDDEN)]
   const states = new Map(workspaces.filter(isLocal).map((w) => [realpath(w.path), w.status?.state]))
   const statusOf = (worktree: string): ChildStatus => states.get(realpath(worktree)) ?? 'unknown'
-  const all = stores.map((s): Progress => {
+  const all = readStores(workspaces).map((s): Progress => {
     const at = { path: s.path, project: s.project }
     try {
       const answered = (id: string) => `${s.path}#${id}` in sent || `${s.path}#${id}` in hidden

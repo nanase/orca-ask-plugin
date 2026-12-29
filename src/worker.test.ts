@@ -390,6 +390,23 @@ test('進捗を求められたときだけ、子の状態を 1 回尋ねる。�
   }
 })
 
+test('進捗を読んでも、答えた印と隠した印は消さない', async () => {
+  const { root, store, list } = withTask('working')
+  // 進捗を読むときだけ、HQ のワークスペースが一覧から抜けている
+  const partial = (params?: { includeStatus?: boolean }) => (params?.includeStatus ? { workspaces: [], truncated: false } : list())
+  const marks = { sent: { [`${store}#U10`]: 1 }, hidden: { [`${store}#U2`]: 1 } }
+  const worker = await mountWorker(main, { host: mockHost({ results: { 'workspace.list': partial }, storage: structuredClone(marks) }) })
+  try {
+    await worker.request('items.list')
+    assert.deepEqual(await worker.request('progress.read'), [])
+    const { sent, hidden } = worker.host.data().storage
+    assert.deepEqual({ sent, hidden }, marks)
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('子の状態を返せない古い Orca では、不明として出す', async () => {
   const { root, list } = withTask()
   const refuse = (params?: { includeStatus?: boolean }) => {
