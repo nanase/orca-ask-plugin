@@ -1,10 +1,22 @@
 // `orca plugin test .` が、Orca と同じ実行環境と確かめを使って Node で走らせる。
-import { assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import { afterEach, assert, mockHost, mount as mountPanel, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
-import type { Snapshot } from './protocol'
-import { APP, PICKS, sample, SITE } from './sample'
+import type { Progress, Snapshot, State, Task } from './protocol'
+import { percents, READ_MS, WORDS as PROGRESS } from './progress'
+import { APP, PICKS, progress, sample, SITE } from './sample'
 
 const { WORDS } = panel
+
+/** 開いたパネル。途中で失敗したテストのパネルも閉じる。残すと、読み直しのタイマーで Node が終わらない */
+const mounted: TestPanel[] = []
+const mount: typeof mountPanel = async (...args) => {
+  const view = await mountPanel(...args)
+  mounted.push(view)
+  return view
+}
+afterEach(async () => {
+  for (const view of mounted.splice(0)) await view.unmount()
+})
 
 /** 送った中身を sent に、タブで開いた URL を pages に控えるホスト。answer は items.send の返事 */
 function host(sent: unknown[], snapshot: Snapshot = sample, answer = { ok: true, message: '知らせました' }, pages: string[] = [], opens: () => boolean = () => true, outside: () => boolean = () => true) {
@@ -12,6 +24,7 @@ function host(sent: unknown[], snapshot: Snapshot = sample, answer = { ok: true,
     results: { 'shell.openExternal': () => ({ opened: outside() }) },
     requests: {
       'items.list': () => snapshot,
+      'progress.read': progress.plan,
       'items.send': (input) => {
         sent.push(input)
         return answer
@@ -37,6 +50,7 @@ async function close(view: TestPanel) {
 }
 
 const open = (view: TestPanel, title: RegExp) => view.press({ role: 'button', text: title })
+const tab = (view: TestPanel, value: 'ask' | 'report' | 'progress') => view.select({ label: WORDS.tabs }, value)
 
 test('一覧に優先度と理由、急ぎの件数を出し、ページを直に開ける', async () => {
   const pages: string[] = []
@@ -46,14 +60,17 @@ test('一覧に優先度と理由、急ぎの件数を出し、ページを直�
   assert.ok(view.find({ text: 'S41 が答えを待って停止' }))
   assert.ok(view.find({ text: '急ぎ' }))
   assert.ok(view.find({ text: '早めに' }))
-  assert.ok(view.find({ text: 'いつでも' }))
   assert.ok(view.find({ text: /3 件 · 急ぎ 2 件/ }))
-  assert.ok(view.find({ text: /5 件 · 急ぎ 1 件/ }))
+  assert.ok(view.find({ text: /4 件 · 急ぎ 1 件/ }))
   await view.press({ label: 'PR を開く' })
   assert.deepEqual(pages, ['https://github.com/example/myapp/pull/103'])
   assert.deepEqual(h.callsOf('shell.openExternal'), [])
-  await view.toggle({ label: WORDS.showReports })
+  // 報告は、報告のタブにだけ出る
   assert.equal(view.find({ text: /空状態の文言/ }), null)
+  await tab(view, 'report')
+  assert.ok(view.find({ text: /空状態の文言/ }))
+  assert.ok(view.find({ text: 'いつでも' }))
+  assert.equal(view.find({ text: /U13/ }), null)
   await close(view)
 })
 
@@ -177,7 +194,7 @@ test('入力欄へは初めの文だけを渡し、打っている間は値を�
 
 test('送っている間は書き足せず、送り終えたら書きかけを消す', async () => {
   let finish = (_answer: { ok: boolean; message: string }) => {}
-  const h = mockHost({ requests: { 'items.list': () => sample, 'items.send': () => new Promise<{ ok: boolean; message: string }>((resolve) => (finish = resolve)) } })
+  const h = mockHost({ requests: { 'progress.read': [], 'items.list': () => sample, 'items.send': () => new Promise<{ ok: boolean; message: string }>((resolve) => (finish = resolve)) } })
   const view = await mount(panel, { host: h })
   await open(view, /U13/)
   await view.type({ label: WORDS.note }, '答え')
@@ -196,7 +213,7 @@ test('2 件を重ねて送っても、片方の終わりがもう片方の画面
   const finish: Record<string, (answer: { ok: boolean; message: string }) => void> = {}
   const again = `${SITE}#U14`
   const snapshot = { ...sample, sent: { [again]: 1 }, answers: { [again]: '説明文 1' } }
-  const h = mockHost({ requests: { 'items.list': () => snapshot, 'items.send': ({ id }) => new Promise<{ ok: boolean; message: string }>((resolve) => (finish[id] = resolve)) } })
+  const h = mockHost({ requests: { 'progress.read': [], 'items.list': () => snapshot, 'items.send': ({ id }) => new Promise<{ ok: boolean; message: string }>((resolve) => (finish[id] = resolve)) } })
   const view = await mount(panel, { host: h })
   // 操作は、送信の返事がすべて届くまで終わらない。返事を待たずに次へ進む。その間は 1 操作につき 1 文字しか入らない
   const acts: Promise<unknown>[] = []
@@ -224,8 +241,9 @@ test('2 件を重ねて送っても、片方の終わりがもう片方の画面
 })
 
 test('報告の詳細を尋ねている間も、返信を書ける', async () => {
-  const h = mockHost({ requests: { 'items.list': () => sample, 'items.send': () => new Promise<{ ok: boolean; message: string }>((resolve) => setTimeout(() => resolve({ ok: true, message: '' }), 150)) } })
+  const h = mockHost({ requests: { 'progress.read': [], 'items.list': () => sample, 'items.send': () => new Promise<{ ok: boolean; message: string }>((resolve) => setTimeout(() => resolve({ ok: true, message: '' }), 150)) } })
   const view = await mount(panel, { host: h })
+  await tab(view, 'report')
   await open(view, /R7/)
   const pressed = view.press({ text: WORDS.detail })
   await new Promise((resolve) => setTimeout(resolve, 50))
@@ -279,6 +297,7 @@ test('コマンドは完了報告と取り下げ、報告は確認と返信と�
   await view.press({ text: WORDS.done })
   await view.press({ text: WORDS.withdraw })
   await view.press({ text: WORDS.back })
+  await tab(view, 'report')
   await open(view, /R7/)
   assert.ok(JSON.stringify(view.tree()).includes('仮に「通知はありません。」と入れました'))
   assert.equal(view.find({ text: WORDS.withdraw }), null)
@@ -325,6 +344,198 @@ test('開いていた依頼が片付いたら一覧へ戻り、何も無けれ�
   const view = await mount(panel, { host: host([]), persisted: { plugin: { opened: `${SITE}#U99` } } })
   assert.ok(view.find({ text: /U13/ }))
   await view.post('items.changed', { stores: [], sent: {}, hidden: {}, answers: {} })
+  assert.ok(view.find({ text: WORDS.empty }))
+  await tab(view, 'report')
   assert.ok(view.find({ text: WORDS.emptyReports }))
   await close(view)
+})
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+/** 開いている所のどこかに、その文が出ているか。見出しの補足の文は、部品の一部として出る */
+const shows = (view: TestPanel, text: string) => view.find({ text: new RegExp(text.replace(/[()（）|.*+?^$]/g, '\\$&')) }) !== null
+
+/** 進捗のタブを開いた状態のパネル */
+async function inProgress(value: Progress[] | (() => Progress[]), more: Record<string, unknown> = {}) {
+  const h = mockHost({ requests: { 'items.list': sample, 'progress.read': value } })
+  return { h, view: await mount(panel, { host: h, persisted: { plugin: { view: 'progress', ...more } } }) }
+}
+
+test('タブと見出しに、まだ答えていない件数を出す', async () => {
+  const hidden = { [`${APP}#U16`]: 1 }
+  const view = await mount(panel, { host: host([], { ...sample, sent: { [`${SITE}#U12`]: 1 }, hidden }) })
+  const labels = () => view.findAll({ type: 'Tab' }).map((t) => t.label)
+  // 依頼 7 件から、送信済みと非表示を 1 件ずつ引く
+  assert.deepEqual(labels(), ['依頼 5', '報告 1', '進捗 5/12'])
+  assert.ok(view.find({ type: 'Badge', text: WORDS.urgent(2) }))
+  // 非表示の件数は、その種類のタブにだけ出す
+  assert.ok(view.find({ text: WORDS.hidden(1) }))
+  await tab(view, 'report')
+  assert.equal(view.find({ text: WORDS.hidden(1) }), null)
+  await close(view)
+})
+
+test('進捗のどの段でも、件数が下の段の合計と一致する', async () => {
+  const { view } = await inProgress(progress.plan)
+  assert.ok(shows(view, PROGRESS.ratio(12, 5)))
+  assert.ok(shows(view, `${PROGRESS.ratio(9, 3)} · あなたの番 2`))
+  assert.ok(shows(view, PROGRESS.ratio(3, 2)))
+  assert.ok(shows(view, PROGRESS.ratio(2, 1)))
+  for (const text of ['完了 5', '作業中 1', '待機中 1', 'あなたの番 2', '停止 1', '未着手 2']) assert.ok(view.find({ text }), text)
+  await close(view)
+})
+
+test('グラフの幅は整数の割合で、合計が 100 になる', () => {
+  assert.deepEqual(percents([1]), [100])
+  assert.deepEqual(percents([1, 1, 1]), [34, 33, 33])
+  // 1 件しか無いものも消さない
+  assert.deepEqual(percents([1, 499]), [1, 99])
+  assert.deepEqual(percents([1, 1, 1, 1, 1, 1, 494]), [1, 1, 1, 1, 1, 1, 94])
+  for (const n of [[5, 1, 1, 2, 1, 2], [17, 4, 1, 3, 1, 2, 9]]) assert.equal(percents(n).reduce((a, b) => a + b, 0), 100)
+})
+
+test('まとまりから段階まで開け、依頼へ移って同じタブへ戻れる', async () => {
+  const { view } = await inProgress(progress.plan)
+  assert.ok(shows(view, 'あなたの番 · 画面の承認 3/4'))
+  assert.ok(shows(view, '停止 · 本実装 2/4（3 時間前の記録）'))
+  assert.ok(shows(view, '待機中 · 2 回目の測定'))
+  assert.equal(view.find({ text: 'PR' }), null)
+  await view.toggle({ label: '単位の変換' })
+  assert.ok(shows(view, 'PR'))
+  // 未着手と完了は、件数だけを出して閉じておく
+  assert.equal(view.find({ text: '画像の縮小' }), null)
+  await view.toggle({ label: '未着手 2 件' })
+  assert.ok(shows(view, '画像の縮小'))
+  await view.press({ text: PROGRESS.openAsk })
+  assert.ok(view.find({ type: 'Heading', text: '色の変換ページの画面' }))
+  await view.press({ text: WORDS.back })
+  assert.ok(shows(view, '画像の縮小'))
+  await close(view)
+})
+
+test('計画の無いプロジェクトは割合を出さず、古い記録を知らせる。計画の割合にも混ぜない', async () => {
+  const { view } = await inProgress(progress.two)
+  assert.ok(shows(view, PROGRESS.noPlan))
+  assert.ok(view.find({ type: 'Callout', text: /古い情報の可能性があります/ }))
+  assert.ok(shows(view, '3 件 · あなたの番 1'))
+  assert.equal(view.findAll({ type: 'Tab' }).at(-1)?.label, '進捗 5/12')
+  await close(view)
+})
+
+test('タスクも子も無いとき、すべて終わったとき、読めなかったとき', async () => {
+  const none = await inProgress([])
+  assert.ok(shows(none.view, PROGRESS.empty))
+  assert.equal(none.view.findAll({ type: 'Tab' }).at(-1)?.label, '進捗')
+  await close(none.view)
+
+  const done = await inProgress(progress.done)
+  assert.ok(shows(done.view, PROGRESS.ratio(12, 12)))
+  // 終わったまとまりは閉じておく
+  assert.equal(done.view.find({ label: '完了 9 件' }), null)
+  await close(done.view)
+
+  const broken = await inProgress(() => {
+    throw new Error('broken')
+  })
+  assert.ok(broken.view.find({ type: 'Callout', text: PROGRESS.failed }))
+  // 進捗を読めなくても、依頼には答えられる
+  await tab(broken.view, 'ask')
+  assert.ok(broken.view.find({ text: /U13/ }))
+  assert.deepEqual(broken.view.errors, [])
+  await broken.view.unmount()
+})
+
+test('1 つのプロジェクトだけ読めなくても、ほかの進捗は出す', async () => {
+  const { view } = await inProgress([{ path: APP, project: 'myapp', groups: [], loose: [], at: null, stale: false, failed: true }, ...progress.plan])
+  assert.ok(shows(view, PROGRESS.failed))
+  assert.ok(shows(view, '単位の変換'))
+  await close(view)
+})
+
+test('書きかけの答えは、タブを切り替えても消えない', async () => {
+  const view = await mount(panel, { host: host([]) })
+  await open(view, /U13/)
+  await view.type({ label: WORDS.note }, '書きかけ')
+  await view.press({ text: WORDS.back })
+  await tab(view, 'progress')
+  await tab(view, 'report')
+  await tab(view, 'ask')
+  await open(view, /U13/)
+  assert.equal(view.valueOf({ label: WORDS.note }), '書きかけ')
+  await close(view)
+})
+
+test('進捗は、見えている間だけ読む。書き換わった知らせが続いても、重ねて読まない', async () => {
+  const running = { now: 0, most: 0, count: 0 }
+  const h = mockHost({
+    requests: {
+      'items.list': sample,
+      'progress.read': async () => {
+        running.count++
+        running.most = Math.max(running.most, ++running.now)
+        await wait(100)
+        running.now--
+        return progress.plan
+      }
+    }
+  })
+  const view = await mount(panel, { host: h })
+  await view.settled()
+  assert.equal(running.count, 1)
+  await Promise.all([1, 2, 3, 4, 5].map(() => view.post('progress.changed', null)))
+  await wait(300)
+  // 読んでいる間に届いた知らせは、終わった後の 1 回にまとめる
+  assert.ok(running.count <= 3, String(running.count))
+  assert.equal(running.most, 1)
+
+  const before = running.count
+  await view.setVisible(false)
+  await view.post('progress.changed', null)
+  await wait(2300)
+  assert.equal(running.count, before)
+  await view.setVisible(true)
+  await wait(2300)
+  // 隠れていた間の知らせは、見えたときに 1 回だけ読む。依頼のタブでは、知らせが無ければ読まない
+  assert.equal(running.count, before + 1)
+  await close(view)
+})
+
+test('進捗のタブを見ている間は、10 秒ごとに読み直す', async () => {
+  let count = 0
+  const { view } = await inProgress(() => {
+    count++
+    return progress.plan
+  })
+  const clock = Date.now
+  try {
+    await wait(2300)
+    assert.equal(count, 1)
+    const from = clock()
+    Date.now = () => clock() + READ_MS
+    await wait(2300)
+    assert.equal(count, 2, `${clock() - from} ms の間に読んだ回数`)
+    await wait(2300)
+    assert.equal(count, 2)
+  } finally {
+    Date.now = clock
+  }
+  await close(view)
+})
+
+test('500 件をすべて開いても、Orca が描ける大きさに収まる', async () => {
+  const states: State[] = ['you', 'stopped', 'working', 'idle']
+  const steps = Array.from({ length: 12 }, (_, i) => `段階 ${i}`)
+  // 動いているタスクは、段階の一覧を開ける 40 件と、開けない 100 件
+  for (const active of [40, 100]) {
+    const each = active / 5
+    const groups: Task[] = Array.from({ length: 5 }, (_, g) => ({
+      id: `T${g + 1}`, title: `まとまり ${g}`, state: 'todo',
+      children: Array.from({ length: 100 }, (_, i): Task => ({ id: `T${1000 + g * 100 + i}`, title: `タスク ${g}-${i}`, ...(i < each ? { state: states[i % 4], steps, step: 3, ask: 'U12' } : { state: i % 2 ? 'todo' : 'done' }) }))
+    }))
+    const openIds = Object.fromEntries(groups.flatMap((g) => [[`${SITE}#${g.id}`, true], [`${SITE}#${g.id}:todo`, true], [`${SITE}#${g.id}:done`, true], ...(g.children ?? []).map((t) => [`${SITE}#${t.id}`, true])]))
+    const { view } = await inProgress([{ path: SITE, project: 'site', groups, loose: [], at: 1, stale: false }], { openIds })
+    assert.ok(shows(view, 'タスク 4-99'))
+    assert.equal(shows(view, '段階 11'), active === 40)
+    assert.ok(shows(view, '段階 3 4/12'))
+    await close(view)
+  }
 })

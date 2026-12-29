@@ -2,11 +2,12 @@
 // パネルとステータスバーへ出す。パネルでボタンが押されたら、HQ のチャットへ知らせる。
 // ステータスバーの項目があるので、プラグインが有効な間はずっと動く。
 import { execFile } from 'node:child_process'
-import { existsSync, watch, type FSWatcher } from 'node:fs'
+import { existsSync, realpathSync, watch, type FSWatcher } from 'node:fs'
 import { basename, dirname } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { fit, httpUrl, isAsk, notice, problem, readHq, readItems, storeOf, summary } from './ledger'
-import type { Snapshot, Store } from './protocol'
+import { fit, httpUrl, notice, problem, readHq, readItems, storeOf, summary } from './ledger'
+import { isAsk, type Progress, type Snapshot, type Store } from './protocol'
+import { fitProgress, readProgress, type ChildStatus } from './tasks'
 
 const POLL_MS = 10_000
 /** タブの操作 1 回を待つ時間。パネルが待つ OPEN_MS より先に終わらせる */
@@ -16,6 +17,7 @@ const HIDDEN = 'hidden'
 const ANSWERS = 'answers'
 let timer: ReturnType<typeof setInterval> | undefined
 let soon: ReturnType<typeof setTimeout> | undefined
+let progressSoon: ReturnType<typeof setTimeout> | undefined
 /** 保管先のパス → 台帳の書き込みの見張り */
 const watchers = new Map<string, FSWatcher>()
 
@@ -89,12 +91,34 @@ function marks<T extends number | string>(orca: OrcaWorkerApi, key: string, live
   })
 }
 
-async function collect(orca: OrcaWorkerApi): Promise<Snapshot> {
-  const { workspaces } = await orca.host.call('workspace.list', {})
+type Workspace = Awaited<ReturnType<typeof listWorkspaces>>[number]
+
+const listWorkspaces = async (orca: OrcaWorkerApi) => (await orca.host.call('workspace.list', {})).workspaces
+
+/** 子の状態も付けて並べる。host API 1.7 より前の Orca は断るので、そのときは状態なしで並べる */
+async function listWithStatus(orca: OrcaWorkerApi): Promise<Workspace[]> {
+  try {
+    return (await orca.host.call('workspace.list', { includeStatus: true })).workspaces
+  } catch {
+    return listWorkspaces(orca)
+  }
+}
+
+function realpath(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
+/** このマシンのファイルしか読めない。SSH やペアリングした接続先のワークスペースは飛ばす */
+const isLocal = (w: Workspace) => !w.hostId || w.hostId === 'local'
+
+async function collect(orca: OrcaWorkerApi, workspaces: Workspace[]): Promise<Snapshot> {
   const stores = new Map<string, Store>()
   for (const w of workspaces) {
-    // このマシンのファイルしか読めない。SSH やペアリングした接続先のワークスペースは飛ばす
-    if (w.hostId && w.hostId !== 'local') continue
+    if (!isLocal(w)) continue
     const path = storeOf(w.path)
     if (!path || stores.has(path)) continue
     const project = w.project || basename(dirname(dirname(path)))
@@ -110,6 +134,25 @@ async function collect(orca: OrcaWorkerApi): Promise<Snapshot> {
   }
 }
 
+/** 保管先ごとの進捗。タスクも子も無い保管先は入れない */
+async function collectProgress(orca: OrcaWorkerApi): Promise<Progress[]> {
+  const workspaces = await listWithStatus(orca)
+  const { stores, sent, hidden } = await collect(orca, workspaces)
+  const states = new Map(workspaces.filter(isLocal).map((w) => [realpath(w.path), w.status?.state]))
+  const statusOf = (worktree: string): ChildStatus => states.get(realpath(worktree)) ?? 'unknown'
+  const all = stores.map((s): Progress => {
+    const at = { path: s.path, project: s.project }
+    try {
+      const answered = (id: string) => `${s.path}#${id}` in sent || `${s.path}#${id}` in hidden
+      return { ...at, ...readProgress(s.path, s.items, (i) => answered(i.id), statusOf) }
+    } catch (error) {
+      orca.log(`progress ${s.path}: ${(error as Error).message}`)
+      return { ...at, groups: [], loose: [], at: null, stale: false, failed: true }
+    }
+  })
+  return fitProgress(all.filter((p) => p.failed || p.groups.length > 0 || p.loose.length > 0))
+}
+
 /** ステータスバーに出す件数。人の番の依頼だけを数え、報告・知らせ済み・隠したものは数えない */
 function openAsks(snapshot: Snapshot): number {
   return snapshot.stores
@@ -121,7 +164,7 @@ function openAsks(snapshot: Snapshot): number {
  * 台帳が書き換わったら、次の見回りを待たずに知らせる。HQ が足した依頼をすぐ出すためである。
  * 見張れない環境では POLL_MS ごとの見回りだけになる
  */
-function watchStores(paths: string[], changed: () => void): void {
+function watchStores(paths: string[], changed: () => void, progressChanged: () => void): void {
   for (const [path, watcher] of watchers) {
     if (paths.includes(path)) continue
     watcher.close()
@@ -133,6 +176,7 @@ function watchStores(paths: string[], changed: () => void): void {
       const watcher = watch(path, { recursive: true }, (_event, name) => {
         // 同じフォルダの runs/ には、実行中のコマンドの出力が書かれ続ける
         if (!name || /^(ledger|\.hq_to)/.test(String(name))) changed()
+        if (!name || /^(tasks\b|[^/\\]+\.md$)/.test(String(name))) progressChanged()
       })
       watcher.on('error', () => {
         watcher.close()
@@ -155,9 +199,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     }, 200)
   }
 
+  // HQ は続けて何件も書くので、まとめて 1 回だけ知らせる
+  const tellProgress = () => {
+    clearTimeout(progressSoon)
+    progressSoon = setTimeout(() => orca.panels.post('progress.changed', null), 200)
+  }
+
   async function refresh(force = false): Promise<Snapshot> {
-    const snapshot = await collect(orca)
-    watchStores(snapshot.stores.map((s) => s.path), refreshSoon)
+    const snapshot = await collect(orca, await listWorkspaces(orca))
+    watchStores(snapshot.stores.map((s) => s.path), refreshSoon, tellProgress)
     const key = JSON.stringify(snapshot)
     if (force || key !== last) {
       last = key
@@ -174,9 +224,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   orca.panels.handle('items.list', () => refresh())
+  orca.panels.handle('progress.read', () => collectProgress(orca))
 
   orca.panels.handle('items.send', async ({ store, id, action, reply }) => {
-    const snapshot = await collect(orca)
+    const snapshot = await collect(orca, await listWorkspaces(orca))
     const target = snapshot.stores.find((s) => s.path === store)
     const item = target?.items.find((i) => i.id === id)
     if (!target || !item) return { ok: false, message: `${id} は台帳にありません。すでに片付いた可能性があります` }
@@ -230,6 +281,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 export function deactivate(): void {
   clearInterval(timer)
   clearTimeout(soon)
+  clearTimeout(progressSoon)
   for (const watcher of watchers.values()) watcher.close()
   watchers.clear()
 }

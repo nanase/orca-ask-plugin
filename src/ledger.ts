@@ -7,11 +7,6 @@ import { isUrgent, pickedIn, type Action, type Item, type Picks, type Priority, 
 /** パネルに出す種類。cleanup（VS Code で人がセッションを閉じるもの）は Orca では使わないので出さない */
 const KINDS = new Set(['U', 'merge', 'close', 'R'])
 
-/** 人への依頼か。R（報告）でなければ依頼 */
-export function isAsk(item: Item): boolean {
-  return item.kind !== 'R'
-}
-
 /** frontmatter（先頭の --- から次の --- まで）の「キー: 値」を読む */
 export function frontmatter(text: string): Record<string, string> {
   const lines = text.split('\n')
@@ -40,7 +35,7 @@ const COMMAND = 12_000
 const TOTAL = 150_000
 const OMITTED = '報告が多いため、ここでは詳細を省いています。'
 
-function clip(text: string, max: number): string {
+export function clip(text: string, max: number): string {
   const chars = [...text]
   return chars.length > max ? `${chars.slice(0, max).join('')}…` : text
 }
@@ -177,6 +172,7 @@ export function readItems(store: string): Item[] {
       if (item.kind === 'U' && (fields.ask === 'approve' || fields.ask === 'choose')) item.ask = fields.ask
       if (item.ask === 'choose') item.questions = readQuestions(fields.questions)
       if (fields.priority && ORDER.includes(fields.priority as Priority)) item.priority = fields.priority as Priority
+      if (/^T\d+$/.test(fields.task ?? '')) item.task = fields.task
       if (fields.reason) item.reason = clip(fields.reason, LINE)
       if (fields.about) item.about = clip(fields.about, 1000)
       const url = webUrl(fields.url)

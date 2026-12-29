@@ -2,9 +2,9 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import { fit, notice, problem, readQuestions, summary, webUrl } from './ledger'
-import type { Item } from './protocol'
+import { countOf, type Item } from './protocol'
 import * as main from './worker'
 
 /** 台帳を 1 つ持つワークスペースを作る。hq を渡すと .hq_to も書く */
@@ -350,4 +350,109 @@ test('渡せる大きさを超えたら、詳細は省いたと書き、コマ�
   assert.match(items[1].detail ?? '', /省いています/)
   assert.deepEqual([items[2].command, items[2].longCommand], [undefined, true])
   assert.equal(items[3].command, 'make')
+})
+
+/** 子を 1 つ持つ保管先。子の作業ツリーは root/tree */
+function withTask(state?: string) {
+  const { root, store } = workspace('orca_session_id:abc')
+  const tree = join(root, 'tree')
+  mkdirSync(tree)
+  mkdirSync(join(store, 'tasks', 'main'), { recursive: true })
+  writeFileSync(join(store, 'S1.md'), `---\ntitle: S1 作業\nsid: S1\nworktree: ${tree}\nsession: orca_session_id:x\n---\n`)
+  writeFileSync(join(store, 'tasks', 'main', 'T1.md'), '---\nid: T1\nkind: task\ntitle: 新しいページ\nstate: open\nsessions: S1\n---\n')
+  const list = (params?: { includeStatus?: boolean }) => ({
+    workspaces: [
+      { id: 'w1', kind: 'worktree', name: 'main', project: 'myapp', path: root, branch: 'main', hostId: 'local' },
+      { id: 'w2', kind: 'worktree', name: 's1', project: 'myapp', path: tree, branch: 's1', hostId: 'local', ...(params?.includeStatus && state ? { status: { state, unread: false, terminalCount: 1, lastActivityAt: null } } : {}) }
+    ],
+    truncated: false
+  })
+  return { root, store, list }
+}
+const statusCalls = (h: ReturnType<typeof mockHost>) => h.callsOf('workspace.list').filter((p) => (p as { includeStatus?: boolean } | undefined)?.includeStatus).length
+
+test('進捗を求められたときだけ、子の状態を 1 回尋ねる。タスクは依頼と報告に混ざらない', async () => {
+  const { root, store, list } = withTask('working')
+  const h = mockHost({ results: { 'workspace.list': list } })
+  const worker = await mountWorker(main, { host: h })
+  try {
+    const { stores } = await worker.request('items.list')
+    assert.ok(stores[0].items.every((i) => !i.id.startsWith('T')))
+    assert.equal(statusCalls(h), 0)
+    const [progress] = await worker.request('progress.read')
+    assert.equal(statusCalls(h), 1)
+    assert.deepEqual([progress.path, progress.project, progress.stale], [store, 'myapp', false])
+    assert.deepEqual(progress.groups, [{ id: 'T1', title: '新しいページ', state: 'working' }])
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('子の状態を返せない古い Orca では、不明として出す', async () => {
+  const { root, list } = withTask()
+  const refuse = (params?: { includeStatus?: boolean }) => {
+    if (params?.includeStatus) throw hostError('invalid_params')
+    return list()
+  }
+  for (const answer of [refuse, list]) {
+    const worker = await mountWorker(main, { host: mockHost({ results: { 'workspace.list': answer } }) })
+    try {
+      assert.equal((await worker.request('progress.read'))[0].groups[0].state, 'unknown')
+    } finally {
+      await worker.deactivate()
+    }
+  }
+  rmSync(root, { recursive: true, force: true })
+})
+
+test('タスクの一覧が無い HQ では、依頼と報告がこれまでどおり並び、進捗は空になる', async () => {
+  const { root } = workspace('orca_session_id:abc')
+  const worker = await mountWorker(main, { host: host(root) })
+  try {
+    assert.equal((await worker.request('items.list')).stores[0].items.length, 4)
+    assert.deepEqual(await worker.request('progress.read'), [])
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('タスクが書き換わったら、続けて何件書かれても、まとめて知らせる', async () => {
+  const { root, store, list } = withTask('done')
+  const worker = await mountWorker(main, { host: mockHost({ results: { 'workspace.list': list } }) })
+  const told = () => worker.posts.filter((p) => p.event === 'progress.changed').length
+  try {
+    await worker.request('items.list')
+    const add = (n: number) => writeFileSync(join(store, 'tasks', 'main', `T${n}.md`), `---\nid: T${n}\ntitle: 追加\nstate: open\n---\n`)
+    // 見張りが動き始める前の書き込みは届かないことがあるので、書き直しながら待つ
+    for (const end = Date.now() + 5000; told() === 0 && Date.now() < end; await new Promise((r) => setTimeout(r, 500))) add(2)
+    assert.ok(told() > 0)
+    await new Promise((r) => setTimeout(r, 500))
+    const before = told()
+    for (let n = 3; n < 40; n++) add(n)
+    await new Promise((r) => setTimeout(r, 1000))
+    assert.ok(told() - before >= 1 && told() - before <= 3, String(told() - before))
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('タスクが 150 件あっても、パネルへ渡せる大きさに収まる', async () => {
+  const { root, store, list } = withTask('working')
+  const steps = JSON.stringify(Array.from({ length: 12 }, (_, i) => `${i}${'段'.repeat(39)}`))
+  for (let n = 2; n <= 151; n++) {
+    writeFileSync(join(store, 'tasks', 'main', `T${n}.md`), `---\nid: T${n}\ntitle: ${'見出し'.repeat(60)}\nstate: ${n % 3 ? 'open' : 'done'}\nsessions: S1\nsteps: ${steps}\nstep: 0${'段'.repeat(39)}\n---\n`)
+  }
+  const worker = await mountWorker(main, { host: mockHost({ results: { 'workspace.list': list } }) })
+  try {
+    const answer = await worker.request('progress.read')
+    assert.ok(Buffer.byteLength(JSON.stringify(answer)) < 256 * 1024)
+    assert.deepEqual([countOf(answer[0].groups), countOf(answer[0].groups, 'done'), countOf(answer[0].groups, 'working')], [151, 50, 101])
+  } finally {
+    await worker.deactivate()
+    rmSync(root, { recursive: true, force: true })
+  }
 })

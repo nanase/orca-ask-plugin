@@ -45,6 +45,13 @@ export type Item = {
   questions?: Question[]
   /** 報告の詳細。長いときは途中まで */
   detail?: string
+  /** どのタスクの依頼か（T12）。書かれていなければ、依頼元の S番号で結び付ける */
+  task?: string
+}
+
+/** 人への依頼か。R（報告）でなければ依頼 */
+export function isAsk(item: Item): boolean {
+  return item.kind !== 'R'
 }
 
 /** 急ぎとして扱うか。子が止まっている報告は、付いている優先度にかかわらず急ぎとする */
@@ -61,6 +68,60 @@ export type Store = {
   /** HQ の宛先。orca.sh status が .hq_to に残す。まだ無ければ null */
   hq: string | null
   items: Item[]
+}
+
+/** タスクの状態。you は人の番、stopped は子が止まっている、unknown は Orca に尋ねても分からない */
+export type State = 'done' | 'working' | 'idle' | 'stopped' | 'you' | 'todo' | 'unknown'
+
+/** タスク 1 件。children があるものはまとまりで、数えるのは末端のタスクだけ */
+export type Task = {
+  /** T12。計画に無い子は S 番号 */
+  id: string
+  title: string
+  state: State
+  /** 状態の補足（「子の画面で承認待ち」など） */
+  note?: string
+  /** 対応する依頼の ID */
+  ask?: string
+  /** 段階の名前。動いているタスクにだけ付ける */
+  steps?: string[]
+  /** 今の段階（steps の何番目か） */
+  step?: number
+  /** steps に無い段階。HQ が自由に書いたもの */
+  doing?: string
+  /** 段階の記録が古いとき、何時間前のものか */
+  age?: number
+  children?: Task[]
+  /** 大きさの都合で名前を省いた、すぐ下のタスクの件数 */
+  more?: Partial<Record<State, number>>
+}
+
+/** 保管先 1 つぶんの進捗 */
+export type Progress = {
+  /** 保管先の絶対パス */
+  path: string
+  project: string
+  /** 計画にあるタスク。空なら、HQ がまだ登録していない */
+  groups: Task[]
+  /** どのタスクにも結び付いていない子 */
+  loose: Task[]
+  /** HQ が台帳に最後に書いた時刻 */
+  at: number | null
+  /** 終わっていないタスクがあるのに、HQ の記録が古い */
+  stale: boolean
+  /** 読めなかった */
+  failed?: boolean
+}
+
+/** 末端のタスクの数。state を渡すと、その状態のものだけを数える */
+export function countOf(tasks: Task[], state?: State): number {
+  let n = 0
+  for (const t of tasks) {
+    if (t.children) n += countOf(t.children, state)
+    else if (!state || t.state === state) n++
+    if (t.more) n += state ? (t.more[state] ?? 0) : Object.values(t.more).reduce((a, b) => a + b, 0)
+  }
+  return n
 }
 
 /** 一覧と、HQ へ知らせた項目・パネルで隠した項目（どちらも `保管先#ID` → 時刻） */
@@ -101,11 +162,15 @@ declare module 'orca' {
     }
     /** 項目をこのパネルでだけ隠す。hidden が false なら隠すのをやめる。台帳は変えない */
     'items.hide': { input: { store: string; id: string; hidden: boolean }; output: Snapshot }
+    /** 進捗を読み直して返す。Orca に子の状態を尋ねるので、パネルが見えている間だけ呼ぶ */
+    'progress.read': { output: Progress[] }
     /** ページを Orca のタブで開く。開くのは http と https だけ */
     'page.open': { input: { url: string }; output: { ok: boolean } }
   }
   interface PluginPanelEvents {
     /** 一覧が変わった */
     'items.changed': Snapshot
+    /** タスクの一覧かハンドオフが書き換わった。中身は progress.read で読む */
+    'progress.changed': null
   }
 }

@@ -1,5 +1,6 @@
 // Ask & TODO のパネル。一覧はワーカーが台帳から読み、変わるたびに送ってくる。
-// 一覧はプロジェクトごとに畳める。1 件を開くと、パネル全体がその依頼に答える画面になる（案を並べて B 案に決めた）。
+// 依頼・報告・進捗をタブで切り替える（案を並べて A 案に決めた）。一覧はプロジェクトごとに畳める。
+// 1 件を開くと、パネル全体がその依頼に答える画面になる（案を並べて B 案に決めた）。
 import {
   atom,
   Badge,
@@ -23,7 +24,8 @@ import {
   set,
   shell,
   Stack,
-  Switch,
+  Tab,
+  Tabs,
   Text,
   Textarea,
   update,
@@ -31,7 +33,8 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import { isUrgent, pickedIn, type Action, type Item, type Picks, type Priority, type Question, type Reply, type Snapshot, type Store } from './protocol'
+import { planned, ProgressView, readNow, watchProgress } from './progress'
+import { isAsk, isUrgent, pickedIn, type Action, type Item, type Picks, type Priority, type Question, type Reply, type Snapshot, type Store } from './protocol'
 
 /** ページが開くのを待つ時間。タブの操作が遅いときに、失敗を知らせた後でタブが開かないよう長く取る */
 const OPEN_MS = 60_000
@@ -39,10 +42,14 @@ const OPEN_MS = 60_000
 /** 画面の文言。何も無いときの文言は、案を並べて B 案（対応待ち）に決めた */
 export const WORDS = {
   title: 'Ask & TODO',
-  showReports: '報告',
+  tabs: '表示の切り替え',
+  ask: '依頼',
+  report: '報告',
+  progress: '進捗',
+  urgent: (n: number) => `急ぎ ${n}`,
   empty: '対応待ちの依頼はありません',
-  emptyReports: '対応待ちの依頼も報告もありません',
-  back: '← 一覧',
+  emptyReports: '報告はありません',
+  back: '← 戻る',
   done: '完了報告',
   withdraw: '取り下げ',
   detail: 'HQ に詳細を聞く',
@@ -109,8 +116,9 @@ const unopened = atom<Record<string, boolean>>({})
 const opened = atom<string | null>('opened', null, { persist: 'plugin' })
 /** 送信済みの答えを送り直そうとしている項目（保管先#ID） */
 const redoing = atom<string | null>('redoing', null)
-/** 報告も出すか。パネルを閉じても覚えておく */
-const showReports = atom('showReports', true, { persist: 'plugin' })
+type View = 'ask' | 'report' | 'progress'
+/** 開いているタブ。パネルを閉じても覚えておく */
+const view = atom<View>('view', 'ask', { persist: 'plugin' })
 /** 畳んだプロジェクト（保管先のパス → true）。パネルを閉じても覚えておく */
 const folded = atom<Record<string, boolean>>('folded', {}, { persist: 'plugin' })
 /** 書きかけの答え（保管先#ID）。パネルを閉じても覚えておく */
@@ -225,16 +233,14 @@ async function hide(store: string, id: string, hidden: boolean): Promise<void> {
   set(snapshot, await plugin.request('items.hide', { store, id, hidden }))
 }
 
-async function unhideAll(value: Snapshot): Promise<void> {
-  for (const key of Object.keys(value.hidden)) {
-    const at = key.lastIndexOf('#')
-    await hide(key.slice(0, at), key.slice(at + 1), false)
-  }
+async function unhideAll(items: { store: Store; item: Item }[]): Promise<void> {
+  for (const { store, item } of items) await hide(store.path, item.id, false)
 }
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('items.changed', (payload) => set(snapshot, payload)))
   void reload()
+  watchProgress(ctx, () => read(view) === 'progress')
 }
 
 function Result() {
@@ -544,65 +550,99 @@ function Detail({ store, item, value }: { store: Store; item: Item; value: Snaps
   )
 }
 
+/** 依頼か報告の一覧。非表示にしたものの件数も、この種類の分だけを出す */
+function Items({ value, kind }: { value: Snapshot; kind: 'ask' | 'report' }) {
+  const closed = read(folded)
+  const all = value.stores.map((store) => ({ store, items: store.items.filter((i) => isAsk(i) === (kind === 'ask')) }))
+  const shown = all.map(({ store, items }) => ({ store, items: items.filter((i) => !value.hidden[keyOf(store, i)]) })).filter(({ items }) => items.length > 0)
+  const hidden = all.flatMap(({ store, items }) => items.filter((i) => value.hidden[keyOf(store, i)]).map((item) => ({ store, item })))
+  return (
+    <Stack gap="sm">
+      {shown.length === 0 ? <EmptyState icon="check" title={kind === 'ask' ? WORDS.empty : WORDS.emptyReports} /> : null}
+      {shown.map(({ store, items }) => (
+        <Collapsible
+          key={store.path}
+          title={store.project}
+          description={WORDS.count(items.length, items.filter((i) => isUrgent(i) && !value.sent[keyOf(store, i)]).length)}
+          open={!closed[store.path]}
+          onChange={(open) => update(folded, (before) => ({ ...before, [store.path]: !open }))}
+        >
+          <Stack gap="xs">
+            {store.hq ? null : (
+              <Callout tone="warning" icon="warning">
+                {WORDS.noHq}
+              </Callout>
+            )}
+            {items.map((item) => (
+              <ItemLine key={item.id} store={store} item={item} sent={Boolean(value.sent[keyOf(store, item)])} />
+            ))}
+          </Stack>
+        </Collapsible>
+      ))}
+      {hidden.length > 0 ? (
+        <Row justify="between" align="center">
+          <Text muted size="xs">
+            {WORDS.hidden(hidden.length)}
+          </Text>
+          <Button variant="ghost" size="sm" onPress={() => unhideAll(hidden)}>
+            {WORDS.unhideAll}
+          </Button>
+        </Row>
+      ) : null}
+    </Stack>
+  )
+}
+
 export default function Panel() {
   const value = read(snapshot)
-  const reports = read(showReports)
-  const closed = read(folded)
+  const at = read(view)
   const now = read(opened)
   for (const store of value?.stores ?? []) {
     const item = store.items.find((i) => keyOf(store, i) === now)
     if (value && item) return <Detail store={store} item={item} value={value} />
   }
-  const visible = (store: Store) =>
-    store.items.filter((i) => (reports || i.kind !== 'R') && !value?.hidden[keyOf(store, i)])
-  const stores = value ? value.stores.filter((s) => visible(s).length > 0) : []
-  const hiddenCount = value ? Object.keys(value.hidden).length : 0
+  // まだ答えていない項目。タブと見出しの件数に使う
+  const waiting = (value?.stores ?? []).flatMap((s) => s.items.filter((i) => !value?.sent[keyOf(s, i)] && !value?.hidden[keyOf(s, i)]))
+  const urgent = waiting.filter(isUrgent).length
+  const label = (name: string, count: string | number) => (count ? `${name} ${count}` : name)
+  const list = (kind: 'ask' | 'report') => (value ? <Items value={value} kind={kind} /> : <Text muted>読み込み中…</Text>)
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
-        <Heading>{WORDS.title}</Heading>
         <Row gap="xs" align="center">
-          <Switch label={WORDS.showReports} checked={reports} onChange={(on) => set(showReports, on)} />
-          <IconButton icon="refresh" label="再読み込み" variant="ghost" size="sm" onPress={reload} />
+          <Heading>{WORDS.title}</Heading>
+          {urgent > 0 ? <Badge tone="danger">{WORDS.urgent(urgent)}</Badge> : null}
         </Row>
+        <IconButton
+          icon="refresh"
+          label="再読み込み"
+          variant="ghost"
+          size="sm"
+          onPress={() => {
+            readNow()
+            return reload()
+          }}
+        />
       </Row>
       <Result />
-      {value === null ? (
-        <Text muted>読み込み中…</Text>
-      ) : stores.length === 0 ? (
-        <EmptyState icon="check" title={reports ? WORDS.emptyReports : WORDS.empty} />
-      ) : (
-        stores.map((store) => (
-          <Collapsible
-            key={store.path}
-            title={store.project}
-            description={WORDS.count(visible(store).length, visible(store).filter((i) => isUrgent(i) && !value.sent[keyOf(store, i)]).length)}
-            open={!closed[store.path]}
-            onChange={(open) => update(folded, (before) => ({ ...before, [store.path]: !open }))}
-          >
-            <Stack gap="xs">
-              {store.hq ? null : (
-                <Callout tone="warning" icon="warning">
-                  {WORDS.noHq}
-                </Callout>
-              )}
-              {visible(store).map((item) => (
-                <ItemLine key={item.id} store={store} item={item} sent={Boolean(value.sent[keyOf(store, item)])} />
-              ))}
-            </Stack>
-          </Collapsible>
-        ))
-      )}
-      {value && hiddenCount > 0 ? (
-        <Row justify="between" align="center">
-          <Text muted size="xs">
-            {WORDS.hidden(hiddenCount)}
-          </Text>
-          <Button variant="ghost" size="sm" onPress={() => unhideAll(value)}>
-            {WORDS.unhideAll}
-          </Button>
-        </Row>
-      ) : null}
+      <Tabs
+        label={WORDS.tabs}
+        value={at}
+        onChange={(next) => {
+          set(view, next as View)
+          if (next === 'progress') readNow()
+        }}
+      >
+        <Tab value="ask" label={label(WORDS.ask, waiting.filter(isAsk).length)}>
+          {list('ask')}
+        </Tab>
+        <Tab value="report" label={label(WORDS.report, waiting.filter((i) => !isAsk(i)).length)}>
+          {list('report')}
+        </Tab>
+        <Tab value="progress" label={label(WORDS.progress, planned())}>
+          <ProgressView onAsk={show} />
+        </Tab>
+      </Tabs>
     </Stack>
   )
 }
