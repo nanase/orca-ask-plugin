@@ -17,6 +17,8 @@ const TITLE = 200
 const DEPTH = 6
 /** 進捗全体の上限（バイト）。Orca がパネルへ一度に渡せるのは 256 KiB まで */
 const TOTAL = 200_000
+/** まとまりの数の上限。これより多いと、見出しだけで Orca がパネルを描ける部品の数を超える */
+const GROUPS = 60
 
 /** ハンドオフ 1 件。子の作業の単位 */
 type Handoff = { sid: string; title: string; worktree?: string; started: boolean }
@@ -192,12 +194,18 @@ export function readProgress(store: string, items: Item[], answered: (item: Item
     })
   const groups = build('', [], 1)
 
-  // どのタスクにも結び付いていない、動き始めた子
-  const linked = new Set([...entries.values()].flatMap((e) => e.sessions))
+  // どのタスクにも結び付いていない、動き始めた子。取り消したタスクの子も、まだ動いているのでここに出す
+  const dropped = (e: Entry): boolean => {
+    for (let at: Entry | undefined = e, n = 0; at && n <= entries.size; at = entries.get(parentOf(at)), n++) if (at.state === 'drop') return true
+    return false
+  }
+  const shown = [...entries.values()].filter((e) => !dropped(e))
+  const linked = new Set(shown.flatMap((e) => e.sessions))
+  const ids = new Set(shown.map((e) => e.id))
   const loose = [...handoffs.values()]
     .filter((h) => h.started && !linked.has(h.sid))
     .map((h): Task => {
-      const mine = open.filter((i) => !i.task && i.sid === h.sid)
+      const mine = open.filter((i) => i.sid === h.sid && !(i.task && ids.has(i.task)))
       const { state, note } = decide(status(h.sid), mine, false)
       const ask = mine.find(blocks) ?? mine[0]
       return { id: h.sid, title: h.title, state, ...(note ? { note } : {}), ...(ask ? { ask: ask.id } : {}) }
@@ -227,9 +235,12 @@ function cut(tasks: Task[], state: State): { kept: Task[]; gone: number } {
   return { kept, gone }
 }
 
-/** 進捗を、Orca がパネルへ渡せる大きさに収める。件数は変えない */
+const groupsIn = (tasks: Task[]): number => tasks.reduce((n, t) => n + (t.children ? 1 + groupsIn(t.children) : 0), 0)
+
+/** 進捗を、Orca がパネルへ渡せて、パネルが描ける大きさに収める。件数は変えない */
 export function fitProgress(all: Progress[], total = TOTAL): Progress[] {
   const small = (value: Progress[]) => Buffer.byteLength(JSON.stringify(value)) <= total
+  if (all.reduce((n, p) => n + groupsIn(p.groups), 0) > GROUPS) return flatten(all)
   let now = all
   for (const state of CUT) {
     if (small(now)) return now
@@ -245,12 +256,15 @@ export function fitProgress(all: Progress[], total = TOTAL): Progress[] {
       return { ...p, groups: part(p.groups, 'rest'), loose: part(p.loose, 'rest-loose') }
     })
   }
-  if (small(now)) return now
-  // まとまりの見出しだけでも大きいときは、プロジェクトごとの件数だけを残す
+  return small(now) ? now : flatten(now)
+}
+
+/** プロジェクトごとの件数だけを残す。まとまりの見出しだけでも大きいときに使う */
+function flatten(all: Progress[]): Progress[] {
   const flat = (tasks: Task[], id: string): Task[] => {
     if (tasks.length === 0) return []
     const more = Object.fromEntries(CUT.map((s) => [s, countOf(tasks, s)] as const).filter(([, n]) => n > 0))
     return [{ id, title: 'すべてのタスク', state: 'todo', children: [], more }]
   }
-  return now.map((p) => ({ ...p, groups: flat(p.groups, 'rest'), loose: flat(p.loose, 'rest-loose') }))
+  return all.map((p) => ({ ...p, groups: flat(p.groups, 'rest'), loose: flat(p.loose, 'rest-loose') }))
 }

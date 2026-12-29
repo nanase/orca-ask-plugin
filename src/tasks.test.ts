@@ -220,6 +220,22 @@ test('計画に無い子を分けて出し、まだ起動していない子は�
   }
 })
 
+test('取り消したタスクの子がまだ動いていれば、計画に無い子として出す', () => {
+  const p = place()
+  try {
+    p.child('S1', 'working')
+    p.child('S2', 'done')
+    p.task('T1', { state: 'drop', sessions: 'S1' })
+    p.task('T2', { state: 'drop' })
+    p.task('T3', { parent: 'T2', sessions: 'S2' })
+    p.ask('U1', { session: 'S2', task: 'T3' })
+    assert.deepEqual(p.read().groups, [])
+    assert.deepEqual(p.read().loose.map((t) => [t.id, t.state, t.ask]), [['S1', 'working', undefined], ['S2', 'you', 'U1']])
+  } finally {
+    p.end()
+  }
+})
+
 test('HQ の記録が 2 時間途切れたら知らせる。すべて終わっていれば知らせない', () => {
   const p = place()
   try {
@@ -266,6 +282,7 @@ test('大きさを超えたら、完了・未着手の順に名前を省く。�
   // まとまりだけで大きいとき
   const wide: Progress = { ...project(0), groups: Array.from({ length: 800 }, (_, i) => ({ id: `T${i}`, title: 'あ'.repeat(200), state: 'todo', children: [make(`T${i + 1000}`, 'working')] })) }
   const cut = fitProgress([wide])
+  assert.equal(cut[0].groups.length, 1)
   assert.ok(size(cut) <= 200_000)
   assert.equal(countOf(cut[0].groups, 'working'), 800)
 })

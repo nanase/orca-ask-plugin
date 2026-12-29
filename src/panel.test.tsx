@@ -521,21 +521,40 @@ test('進捗のタブを見ている間は、10 秒ごとに読み直す', async
   await close(view)
 })
 
-test('500 件をすべて開いても、Orca が描ける大きさに収まる', async () => {
+test('まとまりや件数がどれだけ多くても、すべて開いた画面を Orca が描ける', async () => {
   const states: State[] = ['you', 'stopped', 'working', 'idle']
   const steps = Array.from({ length: 12 }, (_, i) => `段階 ${i}`)
-  // 動いているタスクは、段階の一覧を開ける 40 件と、開けない 100 件
-  for (const active of [40, 100]) {
-    const each = active / 5
-    const groups: Task[] = Array.from({ length: 5 }, (_, g) => ({
+  // まとまりの数・1 つの中の件数・そのうち動いている件数・段階の一覧を開けるか
+  const cases: [number, number, number, boolean][] = [
+    [5, 100, 8, true],
+    [5, 100, 20, false],
+    [15, 100, 1, true],
+    [2, 1000, 500, false],
+    [60, 20, 10, false]
+  ]
+  for (const [count, size, active, stepped] of cases) {
+    const groups: Task[] = Array.from({ length: count }, (_, g) => ({
       id: `T${g + 1}`, title: `まとまり ${g}`, state: 'todo',
-      children: Array.from({ length: 100 }, (_, i): Task => ({ id: `T${1000 + g * 100 + i}`, title: `タスク ${g}-${i}`, ...(i < each ? { state: states[i % 4], steps, step: 3, ask: 'U12' } : { state: i % 2 ? 'todo' : 'done' }) }))
+      children: Array.from({ length: size }, (_, i): Task => ({ id: `T${1000 + g * size + i}`, title: `タスク ${g}-${i}`, ...(i < active ? { state: states[i % 4], steps, step: 3, ask: 'U12' } : { state: i % 2 ? 'todo' : 'done' }) }))
     }))
     const openIds = Object.fromEntries(groups.flatMap((g) => [[`${SITE}#${g.id}`, true], [`${SITE}#${g.id}:todo`, true], [`${SITE}#${g.id}:done`, true], ...(g.children ?? []).map((t) => [`${SITE}#${t.id}`, true])]))
     const { view } = await inProgress([{ path: SITE, project: 'site', groups, loose: [], at: 1, stale: false }], { openIds })
-    assert.ok(shows(view, 'タスク 4-99'))
-    assert.equal(shows(view, '段階 11'), active === 40)
-    assert.ok(shows(view, '段階 3 4/12'))
+    const name = `${count} 個 × ${size} 件`
+    assert.deepEqual(view.errors, [], name)
+    assert.ok(shows(view, `まとまり ${count - 1}`), name)
+    assert.equal(shows(view, '段階 11'), stepped, name)
+    assert.ok(shows(view, '段階 3 4/12'), name)
     await close(view)
   }
+})
+
+test('読めなかったプロジェクトの開閉は、ほかを開閉しても忘れない', async () => {
+  const openIds = { [`${APP}#loose`]: false, [`${SITE}#T999`]: true }
+  const { view } = await inProgress([...progress.plan, { path: APP, project: 'myapp', groups: [], loose: [], at: null, stale: false, failed: true }], { openIds })
+  await view.toggle({ label: '単位の変換' })
+  const kept = view.persisted.plugin.openIds as Record<string, boolean>
+  assert.equal(kept[`${APP}#loose`], false)
+  // もう無いタスクの分は捨てる
+  assert.equal(kept[`${SITE}#T999`], undefined)
+  await close(view)
 })

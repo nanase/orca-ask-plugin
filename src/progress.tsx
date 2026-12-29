@@ -5,10 +5,10 @@ import { countOf, type Progress, type State, type Task } from './protocol'
 /** 進捗のタブを見ている間に読み直す間隔。Orca に子の状態を尋ねるので、これより細かくしない */
 export const READ_MS = 10_000
 const TICK_MS = 2_000
-/** 開いた区分に並べる名前の上限。多すぎると、Orca がパネルをまるごと描かない */
+/** 1 つの区分に並べる名前の上限 */
 const NAMES = 100
-/** 動いているタスクがこれより多ければ、段階の一覧を開けるようにしない。理由は NAMES と同じ */
-const STEPPED = 40
+/** パネルに置く部品の数の目安。Orca は、5,000 を超えるパネルをまるごと描かない */
+const NODES = 4_600
 
 export const WORDS = {
   empty: 'タスクはまだありません',
@@ -89,6 +89,25 @@ export function planned(): string {
   return tasks.length > 0 ? `${countOf(tasks, 'done')}/${countOf(tasks)}` : ''
 }
 
+type Limits = { names: number; lines: number; steps: boolean }
+
+/**
+ * 全部を開いても NODES に収まるよう、並べる行の数を決める。閉じる操作もできなくなるのを避けるため、
+ * 開いているかどうかは見ない。部品の数は、まとまり 1 つに 40、タスク 1 件に 12、段階 1 つに 6、名前 1 つに 2 と見積もる
+ */
+function limitsOf(value: Progress[]): Limits {
+  const all = value.map((p) => [...p.groups, ...p.loose])
+  const groups = Math.max(1, all.reduce((n, tasks) => n + groupsIn(tasks) + 2, 0))
+  const active = all.reduce((n, tasks) => n + LIST.reduce((m, s) => m + countOf(tasks, s), 0), 0)
+  const left = NODES - groups * 40
+  const steps = active * (12 + 6 * longest(all.flat())) <= left * 0.8
+  const lines = steps || active * 12 <= left * 0.8 ? Infinity : Math.max(1, Math.floor((left * 0.8) / (groups * 12)))
+  const used = steps ? active * (12 + 6 * longest(all.flat())) : Math.min(active, lines * groups) * 12
+  return { steps, lines, names: Math.max(0, Math.min(NAMES, Math.floor((left - used) / (groups * 4)))) }
+}
+const groupsIn = (tasks: Task[]): number => tasks.reduce((n, t) => n + (t.children ? 1 + groupsIn(t.children) : 0), 0)
+const longest = (tasks: Task[]): number => tasks.reduce((n, t) => Math.max(n, t.steps?.length ?? 0, longest(t.children ?? [])), 0)
+
 const isOpen = (id: string, initial = false) => read(openIds)[id] ?? initial
 
 function idsOf(path: string, tasks: Task[]): string[] {
@@ -97,8 +116,11 @@ function idsOf(path: string, tasks: Task[]): string[] {
 
 /** 開閉を控える。もう無いタスクの分は、このときに捨てる */
 function toggle(id: string, open: boolean): void {
-  const live = new Set((read(progress) ?? []).flatMap((p) => [`${p.path}#loose`, `${p.path}#single`, ...idsOf(p.path, [...p.groups, ...p.loose])]))
-  update(openIds, (before) => ({ ...Object.fromEntries(Object.entries(before).filter(([k]) => live.has(k.replace(/:\w+$/, '')))), [id]: open }))
+  const value = read(progress) ?? []
+  // 読めなかったプロジェクトの分は、次に読めたときのために残す
+  const broken = value.filter((p) => p.failed).map((p) => `${p.path}#`)
+  const live = new Set(value.flatMap((p) => [`${p.path}#loose`, `${p.path}#single`, ...idsOf(p.path, [...p.groups, ...p.loose])]))
+  update(openIds, (before) => ({ ...Object.fromEntries(Object.entries(before).filter(([k]) => live.has(k.replace(/:\w+$/, '')) || broken.some((path) => k.startsWith(path)))), [id]: open }))
 }
 
 function Mark({ state, pad = 'none' }: { state: State; pad?: 'none' | 'sm' }) {
@@ -196,8 +218,8 @@ function Steps({ task }: { task: Task }) {
   )
 }
 
-/** 描く所へ共通で渡すもの。steps が false なら、段階の一覧を開けない */
-type At = { path: string; steps: boolean; onAsk: (key: string) => void }
+/** 描く所へ共通で渡すもの */
+type At = { path: string; limits: Limits; onAsk: (key: string) => void }
 
 function Line({ at, task }: { at: At; task: Task }) {
   const id = `${at.path}#${task.id}`
@@ -206,11 +228,13 @@ function Line({ at, task }: { at: At; task: Task }) {
     <Row gap="none" align="start">
       <Mark state={task.state} pad="sm" />
       <Box grow>
-        {task.steps && at.steps ? (
+        {task.steps && at.limits.steps ? (
           <Collapsible title={task.title} description={where(task)} open={isOpen(id)} onChange={(o) => toggle(id, o)}>
-            <Box paddingX="sm">
-              <Steps task={task} />
-            </Box>
+            {isOpen(id) ? (
+              <Box paddingX="sm">
+                <Steps task={task} />
+              </Box>
+            ) : null}
           </Collapsible>
         ) : (
           <List label={task.title}>
@@ -230,17 +254,18 @@ function Line({ at, task }: { at: At; task: Task }) {
 }
 
 /** 未着手と完了は、数だけを出して閉じておく */
-function Rest({ id, task, state }: { id: string; task: Task; state: State }) {
+function Rest({ id, at, task, state }: { id: string; at: At; task: Task; state: State }) {
   const found = (task.children ?? []).filter((t) => !t.children && t.state === state)
   const total = found.length + (task.more?.[state] ?? 0)
   if (total === 0) return null
-  const names = found.slice(0, NAMES)
+  const names = found.slice(0, at.limits.names)
   const key = `${id}:${state}`
   return (
     <Row gap="none" align="start">
       <Mark state={state} pad="sm" />
       <Box grow>
         <Collapsible title={`${LOOK[state].label} ${total} 件`} open={isOpen(key)} onChange={(o) => toggle(key, o)}>
+          {isOpen(key) ? (
           <Box paddingX="sm" gap="xs">
             {names.map((t) => (
               <Text key={t.id} size="sm" muted>
@@ -253,6 +278,7 @@ function Rest({ id, task, state }: { id: string; task: Task; state: State }) {
               </Text>
             ) : null}
           </Box>
+          ) : null}
         </Collapsible>
       </Box>
     </Row>
@@ -266,19 +292,21 @@ function Fold({ at, task, ratio }: { at: At; task: Task; ratio: boolean }) {
   const ends = children.filter((t) => !t.children)
   const lines = LIST.flatMap((s) => ends.filter((t) => t.state === s))
   const yours = countOf([task], 'you')
-  const busy = LIST.some((s) => countOf([task], s) > 0)
+  // 動いているものがあるまとまりは、初めから開いておく
+  const open = isOpen(id, LIST.some((s) => countOf([task], s) > 0))
   const text = [ratio ? WORDS.ratio(countOf([task]), countOf([task], 'done')) : WORDS.count(countOf([task])), yours > 0 ? `${LOOK.you.label} ${yours}` : ''].filter(Boolean).join(' · ')
   return (
     <Box>
       {ratio ? <Bar tasks={[task]} /> : null}
-      <Collapsible title={task.title} description={text} open={isOpen(id, busy)} onChange={(o) => toggle(id, o)}>
+      <Collapsible title={task.title} description={text} open={open} onChange={(o) => toggle(id, o)}>
+        {open ? (
         <Stack gap="none">
-          {lines.slice(0, NAMES).map((t) => (
+          {lines.slice(0, at.limits.lines).map((t) => (
             <Line key={t.id} at={at} task={t} />
           ))}
-          {lines.length > NAMES ? (
+          {lines.length > at.limits.lines ? (
             <Text size="sm" muted>
-              {WORDS.rest(lines.length - NAMES)}
+              {WORDS.rest(lines.length - at.limits.lines)}
             </Text>
           ) : null}
           {children
@@ -292,9 +320,10 @@ function Fold({ at, task, ratio }: { at: At; task: Task; ratio: boolean }) {
               </Row>
             ))}
           {[...LIST.filter((s) => task.more?.[s]), 'todo' as const, 'done' as const].map((s) => (
-            <Rest key={s} id={id} task={LIST.includes(s) ? { ...task, children: [] } : task} state={s} />
+            <Rest key={s} id={id} at={at} task={LIST.includes(s) ? { ...task, children: [] } : task} state={s} />
           ))}
         </Stack>
+        ) : null}
       </Collapsible>
     </Box>
   )
@@ -335,8 +364,7 @@ function Project({ value, at }: { value: Progress; at: At }) {
 /** onAsk には、開く依頼の「保管先#ID」を渡す */
 export function ProgressView({ onAsk }: { onAsk: At['onAsk'] }) {
   const value = read(progress)
-  const active = (value ?? []).flatMap((p) => [...p.groups, ...p.loose])
-  const steps = LIST.reduce((n, s) => n + countOf(active, s), 0) <= STEPPED
+  const limits = limitsOf(value ?? [])
   const broken = read(failed)
   return (
     <Stack gap="lg">
@@ -350,7 +378,7 @@ export function ProgressView({ onAsk }: { onAsk: At['onAsk'] }) {
       ) : value.length === 0 ? (
         <EmptyState icon="bar-chart-3" title={WORDS.empty} />
       ) : (
-        value.map((p) => <Project key={p.path} value={p} at={{ path: p.path, steps, onAsk }} />)
+        value.map((p) => <Project key={p.path} value={p} at={{ path: p.path, limits, onAsk }} />)
       )}
     </Stack>
   )
